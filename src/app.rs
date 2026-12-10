@@ -1,0 +1,1194 @@
+use crate::engine::{ArrangeOp, WorkEngine};
+use crate::notes::NoteBoard;
+use crate::model::{
+    format_hms, BillableFilter, DateRangePreset, LocalConfig, RecoveryAction, RecoveryItem,
+    RoundingRule,
+};
+use crate::storage::{load_or_create_local_config, save_local_config, StorageManager};
+use crate::ui::canvas::{
+    clamp_zoom, render_canvas_view, CARD_WORLD_HEIGHT_NORMAL, CARD_WORLD_WIDTH,
+};
+use crate::ui::header::render_header;
+use crate::ui::history_drawer::render_history_drawer;
+use crate::ui::modals::render_modals;
+use crate::ui::notes_board::render_notes_view;
+use crate::ui::report::render_report_view;
+
+/// How often open sessions' time is written to the permanent session log.
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(5 * 60);
+use crate::ui::theme::{apply_egui_theme, install_fonts, Palette};
+use chrono::{DateTime, Local, NaiveDate, Utc};
+use eframe::egui::{self, CornerRadius, Id, Pos2, Rect, RichText, Stroke, Vec2};
+use notify_debouncer_mini::{notify::RecommendedWatcher, Debouncer};
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveView {
+    Canvas,
+    Notes,
+    Report,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasFilter {
+    All,
+    Running,
+    Billable,
+    NonBillable,
+}
+
+pub struct WorkLoggerApp {
+    pub config: LocalConfig,
+    pub storage: StorageManager,
+    pub engine: WorkEngine,
+    _watcher: Option<Debouncer<RecommendedWatcher>>,
+    sync_rx: Option<Receiver<()>>,
+
+    pub active_view: ActiveView,
+    pub canvas_filter: CanvasFilter,
+    pub last_canvas_rect: Rect,
+    pub viewport_dirty: bool,
+    last_viewport_save: Instant,
+    last_heartbeat_at: DateTime<Utc>,
+
+    // Inline card description edit
+    pub editing_desc_card_id: Option<String>,
+    pub editing_desc_draft: String,
+
+    // Session history drawer & inline session editing
+    pub history_drawer_card_id: Option<String>,
+    /// Card the drawer last showed, kept so it can slide out after closing.
+    pub history_drawer_last_id: Option<String>,
+    pub manual_desc_draft: String,
+    pub manual_dur_draft: String,
+    pub editing_session_id: Option<String>,
+    pub editing_session_desc: String,
+    pub editing_session_dur: String,
+    /// Report shows memos added up per box instead of single sessions
+    pub report_by_memo: bool,
+
+    // Report filters
+    pub report_range: DateRangePreset,
+    pub report_custom_start: NaiveDate,
+    pub report_custom_end: NaiveDate,
+    pub report_custom_start_str: String,
+    pub report_custom_end_str: String,
+    pub report_client_filter: Option<String>,
+    pub report_billable_filter: BillableFilter,
+    pub report_rounding: RoundingRule,
+
+    // Add / Edit Client Modal
+    pub client_modal_open: bool,
+    pub client_modal_edit_id: Option<String>,
+    pub modal_title: String,
+    pub modal_client: String,
+    pub modal_rate: f64,
+    pub modal_billable: bool,
+    pub modal_desc: String,
+    pub modal_color: String,
+
+    // Manual Entry Modal (from Report view)
+    pub manual_modal_open: bool,
+    pub manual_modal_card_id: Option<String>,
+
+    // Settings & Recovery Modals
+    pub settings_modal_open: bool,
+    pub archived_modal_open: bool,
+    /// Cards selected on the canvas (marquee or Shift/Cmd-click), moved together.
+    pub selected_cards: std::collections::HashSet<String>,
+    /// Screen-space origin of an in-progress selection box, plus whether it adds to the selection.
+    pub marquee: Option<(Pos2, bool)>,
+
+    // ---- Sticky notes board ----
+    pub notes: NoteBoard,
+    pub notes_selected: std::collections::HashSet<String>,
+    pub notes_marquee: Option<(Pos2, bool)>,
+    pub editing_note_id: Option<String>,
+    pub note_draft: String,
+    /// True for the first frame of an edit, so the text field grabs focus once.
+    pub note_focus_pending: bool,
+    /// The note being edited was just created (discard it if left empty).
+    pub editing_note_is_new: bool,
+    /// Unsaved note edits; flushed about once a second while typing.
+    pub notes_dirty: bool,
+    pub last_notes_save: Instant,
+    /// Only show notes of this colour key (None = all).
+    pub notes_filter: Option<String>,
+    /// Colour used for new notes; follows the last colour you picked.
+    pub note_color: String,
+    pub archived_notes_modal_open: bool,
+    /// Notes removed by the last delete, kept so Cmd+Z can bring them back.
+    pub deleted_notes_undo: Vec<crate::model::StickyNote>,
+    /// Notes copied with Cmd+C / Cmd+X, and the text put on the system clipboard
+    /// alongside them (so a paste can tell our copy from text copied elsewhere).
+    pub notes_clipboard: Vec<crate::model::StickyNote>,
+    pub notes_clipboard_text: String,
+    pub last_notes_rect: Rect,
+    pub pending_recoveries: Vec<RecoveryItem>,
+
+    // Toast notification
+    toast: Option<(String, Instant)>,
+    /// When the sync folder was last checked for changes from other Macs
+    last_sync_scan: Instant,
+    last_checkpoint: Instant,
+    /// Debounce: last start/pause toggle per card, to swallow accidental double-clicks.
+    last_toggle: Option<(String, Instant)>,
+}
+
+impl WorkLoggerApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let config = load_or_create_local_config();
+        install_fonts(&cc.egui_ctx);
+        apply_egui_theme(&cc.egui_ctx, config.theme);
+
+        let storage = StorageManager::new(
+            config.data_dir.clone(),
+            config.device_id.clone(),
+            config.device_name.clone(),
+        );
+        let mut startup_notice = None;
+        if let Err(err) = storage.load() {
+            startup_notice = Some(format!("Couldn't open the data folder: {err}"));
+        }
+
+        let mut engine = WorkEngine::new();
+        engine.set_cards(storage.cards());
+        // Sample boxes only on a brand-new, local-only install. In a sync folder the
+        // other Mac's data may still be downloading; never seed junk into it.
+        let default_dir = crate::storage::local_config_dir().join("data");
+        if !storage.has_any_cards() && config.data_dir == default_dir {
+            engine.seed_starter_cards();
+            let _ = storage.commit_cards(&engine.cards);
+        }
+        engine.apply_events(storage.session_events());
+
+        let notes = NoteBoard::new(storage.notes());
+        storage.backup_snapshot();
+
+        if let Ok(active_list) = storage.load_local_active_timers() {
+            for t in active_list {
+                engine.active_timers.insert(t.card_id.clone(), t);
+            }
+        }
+        if let Ok(remote) = storage.load_remote_active_timers() {
+            engine.remote_active = remote.cards;
+            engine.remote_sessions = remote.sessions;
+        }
+
+        let now = Utc::now();
+        let pending_recoveries = engine.detect_recovery_items(now, config.recovery_gap_mins);
+
+        let watcher_pair = storage.start_watcher(cc.egui_ctx.clone());
+        let (_watcher, sync_rx) = match watcher_pair {
+            Some((w, rx)) => (Some(w), Some(rx)),
+            None => (None, None),
+        };
+
+        let today = now.with_timezone(&Local).date_naive();
+        let today_str = today.format("%Y-%m-%d").to_string();
+
+        Self {
+            report_rounding: config.default_rounding,
+            config,
+            storage,
+            engine,
+            _watcher,
+            sync_rx,
+            active_view: ActiveView::Canvas,
+            canvas_filter: CanvasFilter::All,
+            last_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 720.0)),
+            viewport_dirty: false,
+            last_viewport_save: Instant::now(),
+            last_heartbeat_at: now,
+            editing_desc_card_id: None,
+            editing_desc_draft: String::new(),
+            history_drawer_card_id: None,
+            history_drawer_last_id: None,
+            manual_desc_draft: String::new(),
+            manual_dur_draft: "30".to_string(),
+            editing_session_id: None,
+            editing_session_desc: String::new(),
+            editing_session_dur: String::new(),
+            report_by_memo: false,
+            report_range: DateRangePreset::Today,
+            report_custom_start: today,
+            report_custom_end: today,
+            report_custom_start_str: today_str.clone(),
+            report_custom_end_str: today_str,
+            report_client_filter: None,
+            report_billable_filter: BillableFilter::All,
+            client_modal_open: false,
+            client_modal_edit_id: None,
+            modal_title: String::new(),
+            modal_client: String::new(),
+            modal_rate: 85.0,
+            modal_billable: true,
+            modal_desc: String::new(),
+            modal_color: "#22c55e".to_string(),
+            manual_modal_open: false,
+            manual_modal_card_id: None,
+            settings_modal_open: false,
+            archived_modal_open: false,
+            selected_cards: Default::default(),
+            marquee: None,
+            notes,
+            notes_selected: Default::default(),
+            notes_marquee: None,
+            editing_note_id: None,
+            note_draft: String::new(),
+            note_focus_pending: false,
+            editing_note_is_new: false,
+            notes_dirty: false,
+            last_notes_save: Instant::now(),
+            notes_filter: None,
+            note_color: "yellow".to_string(),
+            archived_notes_modal_open: false,
+            deleted_notes_undo: Vec::new(),
+            notes_clipboard: Vec::new(),
+            notes_clipboard_text: String::new(),
+            last_notes_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 720.0)),
+            pending_recoveries,
+            toast: startup_notice.map(|m| (m, Instant::now())),
+            last_sync_scan: Instant::now(),
+            // First checkpoint right after startup
+            last_checkpoint: Instant::now()
+                .checked_sub(CHECKPOINT_EVERY)
+                .unwrap_or_else(Instant::now),
+            last_toggle: None,
+        }
+    }
+
+    pub fn pan(&self) -> Vec2 {
+        Vec2::new(self.config.pan_x, self.config.pan_y)
+    }
+
+    pub fn zoom_around_point(&mut self, target_zoom: f32, screen_focus: Pos2, canvas_rect: Rect) {
+        let next_zoom = clamp_zoom(target_zoom);
+        let rel = screen_focus - canvas_rect.min;
+        let world_x = (rel.x - self.config.pan_x) / self.config.zoom;
+        let world_y = (rel.y - self.config.pan_y) / self.config.zoom;
+        self.config.zoom = next_zoom;
+        self.config.pan_x = rel.x - world_x * next_zoom;
+        self.config.pan_y = rel.y - world_y * next_zoom;
+        self.viewport_dirty = true;
+    }
+
+    pub fn fit_canvas_to_cards(&mut self) {
+        let visible: Vec<_> = self.engine.cards.iter().filter(|c| !c.archived).collect();
+        if visible.is_empty() {
+            self.config.zoom = 1.0;
+            self.config.pan_x = 0.0;
+            self.config.pan_y = 0.0;
+            self.save_config();
+            return;
+        }
+        let min_x = visible.iter().map(|c| c.x).fold(f32::INFINITY, f32::min);
+        let min_y = visible.iter().map(|c| c.y).fold(f32::INFINITY, f32::min);
+        let max_x = visible
+            .iter()
+            .map(|c| c.x + CARD_WORLD_WIDTH)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = visible
+            .iter()
+            .map(|c| c.y + 312.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        let content_w = (max_x - min_x).max(CARD_WORLD_WIDTH);
+        let content_h = (max_y - min_y).max(304.0);
+        let pad = 44.0;
+        let avail_w = (self.last_canvas_rect.width() - pad * 2.0).max(200.0);
+        let avail_h = (self.last_canvas_rect.height() - pad * 2.0 - 40.0).max(200.0);
+
+        let zoom = (avail_w / content_w).min(avail_h / content_h).clamp(0.4, 1.15);
+        self.config.zoom = zoom;
+        self.config.pan_x = (self.last_canvas_rect.width() - content_w * zoom) * 0.5 - min_x * zoom;
+        self.config.pan_y =
+            (self.last_canvas_rect.height() - 32.0 - content_h * zoom) * 0.5 - min_y * zoom;
+        self.save_config();
+    }
+
+    pub fn tidy_canvas_layout(&mut self) {
+        let active_indices: Vec<usize> = self
+            .engine
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.archived)
+            .map(|(idx, _)| idx)
+            .collect();
+        if active_indices.is_empty() {
+            return;
+        }
+        let cols = ((active_indices.len() as f32).sqrt().ceil() as usize).clamp(2, 4);
+        let now = Utc::now();
+        for (pos, idx) in active_indices.into_iter().enumerate() {
+            let col = pos % cols;
+            let row = pos / cols;
+            let card = &mut self.engine.cards[idx];
+            card.x = 40.0 + col as f32 * 348.0;
+            card.y = 40.0 + row as f32 * 336.0;
+            card.updated_at = now;
+        }
+        self.save_workspace();
+        self.fit_canvas_to_cards();
+        self.show_toast("Tidied & centered canvas layout");
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn save_config(&self) {
+        let _ = save_local_config(&self.config);
+    }
+
+    /// Records box changes in this Mac's sync log.
+    pub fn save_workspace(&mut self) {
+        if let Err(err) = self.storage.commit_cards(&self.engine.cards) {
+            self.show_toast(format!("Couldn't save boxes: {err}"));
+        }
+    }
+
+    /// Records note changes in this Mac's sync log.
+    pub fn save_notes(&mut self) {
+        if let Err(err) = self.storage.commit_notes(&self.notes.notes) {
+            self.show_toast(format!("Couldn't save notes: {err}"));
+        }
+        self.notes_dirty = false;
+        self.last_notes_save = Instant::now();
+    }
+
+    /// Removes notes everywhere. Deleting is always explicit, never inferred.
+    fn delete_notes_synced(&mut self, ids: &[String]) {
+        if let Err(err) = self.storage.delete_notes(ids) {
+            self.show_toast(format!("Couldn't delete: {err}"));
+        }
+    }
+
+    /// Live-updates the edited note's text and saves at most about once a second,
+    /// so nothing typed is lost even if the app is closed mid-edit.
+    pub fn note_draft_changed(&mut self) {
+        if let Some(id) = self.editing_note_id.clone() {
+            if self.notes.set_text(&id, &self.note_draft) {
+                self.notes_dirty = true;
+            }
+        }
+        if self.notes_dirty && self.last_notes_save.elapsed() > Duration::from_millis(900) {
+            self.save_notes();
+        }
+    }
+
+    /// Adds a note with its top-left near `world` and opens it for typing.
+    pub fn add_note_at(&mut self, world: Pos2) {
+        self.commit_note_edit();
+        let color = self
+            .notes_filter
+            .clone()
+            .unwrap_or_else(|| self.note_color.clone());
+        let id = self.notes.add(world.x, world.y, &color);
+        self.notes_selected.clear();
+        self.notes_selected.insert(id.clone());
+        self.editing_note_id = Some(id);
+        self.editing_note_is_new = true;
+        self.note_draft.clear();
+        self.note_focus_pending = true;
+        self.save_notes();
+    }
+
+    /// World point at the centre of the notes board view.
+    pub fn notes_view_center(&self) -> Pos2 {
+        let r = self.last_notes_rect;
+        Pos2::new(
+            (r.width() * 0.5 - self.config.notes_pan_x) / self.config.notes_zoom,
+            (r.height() * 0.5 - self.config.notes_pan_y) / self.config.notes_zoom,
+        )
+    }
+
+    pub fn quick_add_note(&mut self) {
+        let c = self.notes_view_center();
+        let half = crate::notes::NOTE_DEFAULT_SIZE * 0.5;
+        self.add_note_at(Pos2::new(c.x - half, c.y - half));
+    }
+
+    pub fn start_note_edit(&mut self, id: &str) {
+        self.commit_note_edit();
+        if let Some(n) = self.notes.get(id) {
+            self.note_draft = n.text.clone();
+            self.editing_note_id = Some(id.to_string());
+            self.editing_note_is_new = false;
+            self.note_focus_pending = true;
+            self.notes.bring_to_front(id);
+        }
+    }
+
+    /// Saves the note being edited. A brand-new note left empty is discarded.
+    pub fn commit_note_edit(&mut self) {
+        let Some(id) = self.editing_note_id.take() else {
+            return;
+        };
+        self.note_focus_pending = false;
+        let draft = std::mem::take(&mut self.note_draft);
+        let draft = draft.trim_end().to_string();
+        let is_new = std::mem::take(&mut self.editing_note_is_new);
+        if draft.trim().is_empty() && is_new {
+            self.notes.delete(&[id.clone()]);
+            self.notes_selected.remove(&id);
+            self.delete_notes_synced(&[id]);
+        } else if self.notes.set_text(&id, &draft) || self.notes_dirty {
+            self.save_notes();
+        }
+    }
+
+    /// Selected notes, top-to-bottom then left-to-right.
+    fn selected_notes_sorted(&self) -> Vec<crate::model::StickyNote> {
+        let mut list: Vec<crate::model::StickyNote> = self
+            .notes
+            .active()
+            .filter(|n| self.notes_selected.contains(&n.id))
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        list
+    }
+
+    fn select_new_notes(&mut self, ids: Vec<String>, verb: &str) {
+        let n = ids.len();
+        if n == 0 {
+            return;
+        }
+        self.notes_selected = ids.into_iter().collect();
+        self.save_notes();
+        self.show_toast(if n == 1 {
+            format!("{verb} 1 note")
+        } else {
+            format!("{verb} {n} notes")
+        });
+    }
+
+    /// Copies the selected notes; returns their text for the system clipboard.
+    pub fn copy_selected_notes(&mut self) -> Option<String> {
+        self.commit_note_edit();
+        let notes = self.selected_notes_sorted();
+        if notes.is_empty() {
+            return None;
+        }
+        let text = notes
+            .iter()
+            .map(|n| n.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.notes_clipboard = notes;
+        self.notes_clipboard_text = text.clone();
+        Some(text)
+    }
+
+    /// Pastes copied notes beside the originals. Text copied from somewhere else
+    /// (clipboard no longer matches our copy) becomes a new note instead.
+    pub fn paste_notes(&mut self, clipboard_text: Option<&str>) {
+        self.commit_note_edit();
+        let ours = !self.notes_clipboard.is_empty()
+            && clipboard_text.is_none_or(|t| t == self.notes_clipboard_text);
+        if ours {
+            let src = self.notes_clipboard.clone();
+            let ids = self.notes.duplicate(&src);
+            self.select_new_notes(ids, "Pasted");
+        } else if let Some(text) = clipboard_text.map(str::trim).filter(|t| !t.is_empty()) {
+            let c = self.notes_view_center();
+            let half = crate::notes::NOTE_DEFAULT_SIZE * 0.5;
+            let color = self
+                .notes_filter
+                .clone()
+                .unwrap_or_else(|| self.note_color.clone());
+            let id = self.notes.add(c.x - half, c.y - half, &color);
+            self.notes.set_text(&id, text);
+            self.select_new_notes(vec![id], "Pasted");
+        }
+    }
+
+    pub fn duplicate_selected_notes(&mut self) {
+        self.commit_note_edit();
+        let src = self.selected_notes_sorted();
+        let ids = self.notes.duplicate(&src);
+        self.select_new_notes(ids, "Duplicated");
+    }
+
+    pub fn archive_selected_notes(&mut self) {
+        self.commit_note_edit();
+        let ids: Vec<String> = self.notes_selected.drain().collect();
+        let n = self.notes.archive(&ids);
+        if n > 0 {
+            self.save_notes();
+            self.show_toast(if n == 1 {
+                "Archived 1 note".to_string()
+            } else {
+                format!("Archived {n} notes")
+            });
+        }
+    }
+
+    pub fn delete_selected_notes(&mut self) {
+        self.commit_note_edit();
+        let ids: Vec<String> = self.notes_selected.drain().collect();
+        let removed = self.notes.delete(&ids);
+        if !removed.is_empty() {
+            let n = removed.len();
+            let gone: Vec<String> = removed.iter().map(|n| n.id.clone()).collect();
+            self.deleted_notes_undo = removed;
+            self.delete_notes_synced(&gone);
+            self.show_toast(if n == 1 {
+                "Deleted 1 note  ·  Cmd+Z to undo".to_string()
+            } else {
+                format!("Deleted {n} notes  ·  Cmd+Z to undo")
+            });
+        }
+    }
+
+    pub fn undo_delete_notes(&mut self) {
+        if self.deleted_notes_undo.is_empty() {
+            return;
+        }
+        let restored = std::mem::take(&mut self.deleted_notes_undo);
+        let n = restored.len();
+        self.notes_selected = restored
+            .iter()
+            .filter(|n| !n.archived)
+            .map(|n| n.id.clone())
+            .collect();
+        self.notes.reinsert(restored);
+        self.save_notes();
+        self.show_toast(if n == 1 {
+            "Restored 1 note".to_string()
+        } else {
+            format!("Restored {n} notes")
+        });
+    }
+
+    pub fn recolor_selected_notes(&mut self, color: &str) {
+        let ids: Vec<String> = self.notes_selected.iter().cloned().collect();
+        self.note_color = color.to_string();
+        if self.notes.set_color(&ids, color) > 0 {
+            self.save_notes();
+        }
+    }
+
+    pub fn restore_note(&mut self, id: &str) {
+        if self.notes.restore(id) {
+            self.save_notes();
+            self.show_toast("Restored note to the board");
+        }
+    }
+
+    pub fn delete_note_forever(&mut self, id: &str) {
+        if !self.notes.delete(&[id.to_string()]).is_empty() {
+            self.delete_notes_synced(&[id.to_string()]);
+            self.show_toast("Deleted note permanently");
+        }
+    }
+
+    pub fn save_active_timers(&self) {
+        let list: Vec<_> = self.engine.active_timers.values().cloned().collect();
+        let _ = self.storage.save_active_timers(&list);
+    }
+
+    /// Writes open sessions' time so far into the permanent session log (see
+    /// `WorkEngine::checkpoint_events`). Skipped while an interrupted-timer prompt
+    /// is waiting, so time the Mac was asleep or off is never logged unasked.
+    pub fn checkpoint_sessions(&mut self) {
+        self.last_checkpoint = Instant::now();
+        if !self.pending_recoveries.is_empty() {
+            return;
+        }
+        let events = self
+            .engine
+            .checkpoint_events(&self.config.device_id, Utc::now());
+        if events.is_empty() {
+            return;
+        }
+        for ev in &events {
+            let _ = self.storage.append_session_event(ev);
+        }
+        self.save_active_timers();
+    }
+
+    pub fn toggle_card_timer(&mut self, card_id: &str) {
+        if let Some((last_id, at)) = &self.last_toggle {
+            if last_id == card_id && at.elapsed() < Duration::from_millis(500) {
+                return;
+            }
+        }
+        self.last_toggle = Some((card_id.to_string(), Instant::now()));
+        let now = Utc::now();
+        if self.engine.resume_starts_new_day(card_id, now) {
+            // Yesterday's paused time stays on yesterday; today gets a fresh session
+            self.commit_card_active_session(card_id);
+        }
+        let now_running = self.engine.toggle_timer(card_id, now);
+        self.last_heartbeat_at = now;
+        self.save_active_timers();
+        if !now_running {
+            self.checkpoint_sessions();
+        }
+
+        let title = self
+            .engine
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        self.show_toast(if now_running {
+            format!("Started \"{title}\"")
+        } else {
+            format!("Paused \"{title}\"")
+        });
+    }
+
+    pub fn pause_all_timers(&mut self) {
+        let now = Utc::now();
+        let n = self.engine.pause_all(now);
+        self.save_active_timers();
+        self.checkpoint_sessions();
+        if n > 0 {
+            self.show_toast(format!("Paused {n} running timer(s)"));
+        }
+    }
+
+    pub fn fix_card_typo(&mut self, card_id: &str, new_desc: String) {
+        let cleaned = new_desc.trim().to_string();
+        if cleaned.is_empty() {
+            return;
+        }
+        self.engine.fix_description_typo(card_id, cleaned, Utc::now());
+        self.save_workspace();
+        self.save_active_timers();
+        self.checkpoint_sessions();
+        self.show_toast("Updated memo");
+    }
+
+    pub fn switch_card_task(&mut self, card_id: &str, new_desc: String) {
+        let now = Utc::now();
+        let cleaned = new_desc.trim().to_string();
+        let prev_secs = self.engine.current_session_secs(card_id, now);
+        if let Some(ev) =
+            self.engine
+                .switch_task(card_id, cleaned, &self.config.device_id, now)
+        {
+            let _ = self.storage.append_session_event(&ev);
+        }
+        self.last_heartbeat_at = now;
+        self.save_workspace();
+        self.save_active_timers();
+        if prev_secs > 0 {
+            self.show_toast(format!(
+                "Logged {} → New session started",
+                format_hms(prev_secs)
+            ));
+        } else {
+            self.show_toast("Started new session");
+        }
+    }
+
+    pub fn commit_card_active_session(&mut self, card_id: &str) {
+        let now = Utc::now();
+        if let Some(ev) = self
+            .engine
+            .commit_active_timer(card_id, &self.config.device_id, now)
+        {
+            let _ = self.storage.append_session_event(&ev);
+            self.save_active_timers();
+            self.show_toast("Logged session to history");
+        }
+    }
+
+    pub fn add_manual_session(&mut self, card_id: &str, description: String, mins: u64) {
+        let ev = self.engine.add_manual_session(
+            card_id,
+            description,
+            mins,
+            &self.config.device_id,
+            Utc::now(),
+        );
+        let _ = self.storage.append_session_event(&ev);
+        self.show_toast(format!("Added {mins}m manual session"));
+    }
+
+    pub fn update_session(&mut self, session_id: &str, description: String, duration_secs: u64) {
+        if let Some(ev) =
+            self.engine
+                .update_session(session_id, description, duration_secs, Utc::now())
+        {
+            let _ = self.storage.append_session_event(&ev);
+            self.show_toast("Updated session");
+        }
+    }
+
+    pub fn delete_session(&mut self, session_id: &str) {
+        if let Some(ev) = self.engine.delete_session(session_id, Utc::now()) {
+            let _ = self.storage.append_session_event(&ev);
+            self.show_toast("Deleted session");
+        }
+    }
+
+    /// One-click duplicate: copies settings into a new independent card (new id,
+    /// unique title, no sessions/timer) placed where it doesn't overlap anything.
+    /// Align or distribute the selected canvas cards, then save.
+    pub fn arrange_selected(&mut self, op: ArrangeOp) {
+        let ids: Vec<String> = self.selected_cards.iter().cloned().collect();
+        if self.engine.arrange_cards(
+            &ids,
+            op,
+            CARD_WORLD_WIDTH,
+            CARD_WORLD_HEIGHT_NORMAL,
+            32.0,
+        ) {
+            self.save_workspace();
+        }
+    }
+
+    pub fn duplicate_card(&mut self, card_id: &str) {
+        let snap = self.config.snap_to_grid.then_some(20.0);
+        if let Some(card) = self.engine.duplicate_card(
+            card_id,
+            CARD_WORLD_WIDTH,
+            CARD_WORLD_HEIGHT_NORMAL,
+            snap,
+        ) {
+            self.save_workspace();
+            self.show_toast(format!("Duplicated as \"{}\"", card.title));
+        }
+    }
+
+    /// Starts a fresh session on `card_id` using `description` (e.g. continuing a past
+    /// session from history). Any current session with time on it is logged first, so
+    /// nothing is lost or merged; logged sessions stay append-only for safe sync.
+    pub fn continue_with_description(&mut self, card_id: &str, description: String) {
+        let desc = description.trim().to_string();
+        let now = Utc::now();
+        let running = self.engine.is_card_running(card_id);
+        let current_secs = self.engine.current_session_secs(card_id, now);
+        let current_desc = self
+            .engine
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .map(|c| c.current_desc.trim().to_string())
+            .unwrap_or_default();
+
+        if running && current_desc == desc {
+            self.show_toast("Already running this task");
+            return;
+        }
+        if !running && current_secs > 0 && current_desc == desc {
+            // Same task is paused: just resume it instead of splitting
+            self.toggle_card_timer(card_id);
+            return;
+        }
+        if current_secs > 0 {
+            // Logs the current session and starts a new running one with `desc`
+            self.switch_card_task(card_id, desc);
+            return;
+        }
+        if !desc.is_empty() {
+            self.engine.fix_description_typo(card_id, desc, now);
+            self.save_workspace();
+        }
+        if !running {
+            self.toggle_card_timer(card_id);
+        }
+    }
+
+    /// Brings an archived card back to the canvas (old spot, or nearest free one).
+    pub fn restore_card(&mut self, card_id: &str) {
+        let snap = self.config.snap_to_grid.then_some(20.0);
+        if let Some(card) = self.engine.restore_card(
+            card_id,
+            CARD_WORLD_WIDTH,
+            CARD_WORLD_HEIGHT_NORMAL,
+            snap,
+        ) {
+            self.save_workspace();
+            self.show_toast(format!("Restored \"{}\"", card.title));
+        }
+    }
+
+    pub fn archive_card(&mut self, card_id: &str) {
+        let now = Utc::now();
+        if let Some(ev) = self
+            .engine
+            .commit_active_timer(card_id, &self.config.device_id, now)
+        {
+            let _ = self.storage.append_session_event(&ev);
+        }
+        let mut archived_title = String::new();
+        if let Some(card) = self.engine.cards.iter_mut().find(|c| c.id == card_id) {
+            card.archived = true;
+            card.updated_at = now;
+            archived_title = card.title.clone();
+        }
+        if self.history_drawer_card_id.as_deref() == Some(card_id) {
+            self.history_drawer_card_id = None;
+        }
+        self.save_workspace();
+        self.save_active_timers();
+        self.show_toast(format!(
+            "Archived \"{archived_title}\" (billing history preserved)"
+        ));
+    }
+
+    pub fn open_new_client_modal(&mut self) {
+        self.client_modal_open = true;
+        self.client_modal_edit_id = None;
+        self.modal_title.clear();
+        self.modal_client.clear();
+        self.modal_rate = 85.0;
+        self.modal_billable = true;
+        self.modal_desc.clear();
+        self.modal_color = "#22c55e".to_string();
+    }
+
+    pub fn open_edit_client_modal(&mut self, card_id: &str) {
+        if let Some(card) = self.engine.cards.iter().find(|c| c.id == card_id) {
+            self.client_modal_open = true;
+            self.client_modal_edit_id = Some(card.id.clone());
+            self.modal_title = card.title.clone();
+            self.modal_client = card.client.clone();
+            self.modal_rate = card.hourly_rate;
+            self.modal_billable = card.billable;
+            self.modal_desc = card.current_desc.clone();
+            self.modal_color = card.color_hex.clone();
+        }
+    }
+
+    pub fn submit_client_modal(&mut self) {
+        let title = self.modal_title.trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let client = if self.modal_client.trim().is_empty() {
+            title.clone()
+        } else {
+            self.modal_client.trim().to_string()
+        };
+        let desc = if self.modal_desc.trim().is_empty() {
+            format!("Working on {title}")
+        } else {
+            self.modal_desc.trim().to_string()
+        };
+
+        if let Some(edit_id) = self.client_modal_edit_id.clone() {
+            if let Some(card) = self.engine.cards.iter_mut().find(|c| c.id == edit_id) {
+                card.title = title.clone();
+                card.client = client;
+                card.billable = self.modal_billable;
+                card.hourly_rate = if self.modal_billable {
+                    self.modal_rate.max(0.0)
+                } else {
+                    0.0
+                };
+                card.current_desc = desc.clone();
+                card.color_hex = self.modal_color.clone();
+                card.updated_at = Utc::now();
+            }
+            // A memo changed here also applies to the session already running,
+            // like "Fix typo", so the running time is never billed under the old memo.
+            if let Some(timer) = self.engine.active_timers.get_mut(&edit_id) {
+                if timer.description != desc {
+                    timer.description = desc;
+                    self.save_active_timers();
+                    self.checkpoint_sessions();
+                }
+            }
+            self.show_toast(format!("Updated \"{title}\""));
+        } else {
+            // Spawn right in the center of the current pan/zoom viewport
+            let center_x =
+                (self.last_canvas_rect.width() * 0.5 - self.config.pan_x) / self.config.zoom
+                    - CARD_WORLD_WIDTH * 0.5;
+            let center_y =
+                (self.last_canvas_rect.height() * 0.5 - self.config.pan_y) / self.config.zoom
+                    - 140.0;
+            let offset = (self.engine.cards.len() % 4) as f32 * 24.0;
+            let mut x = center_x + offset;
+            let mut y = center_y + offset;
+            if self.config.snap_to_grid {
+                x = (x / 20.0).round() * 20.0;
+                y = (y / 20.0).round() * 20.0;
+            }
+            self.engine.add_card(
+                title.clone(),
+                client,
+                self.modal_billable,
+                self.modal_rate,
+                self.modal_color.clone(),
+                desc,
+                x,
+                y,
+            );
+            self.show_toast(format!("Added \"{title}\" to canvas"));
+        }
+
+        self.client_modal_open = false;
+        self.save_workspace();
+    }
+
+    pub fn open_manual_entry_modal(&mut self) {
+        self.manual_modal_open = true;
+        self.manual_desc_draft.clear();
+        self.manual_dur_draft = "30".to_string();
+    }
+
+    pub fn open_settings_modal(&mut self) {
+        self.settings_modal_open = true;
+    }
+
+    pub fn switch_data_folder(&mut self, ctx: &egui::Context, new_dir: PathBuf) {
+        // Save anything pending so it travels along
+        self.commit_pending_note_text();
+        self.save_workspace();
+        self.save_notes();
+        // Untouched sample boxes stay behind rather than landing on a shared board
+        let drop_ids: std::collections::HashSet<String> = self
+            .engine
+            .cards
+            .iter()
+            .filter(|c| {
+                c.id.starts_with(crate::engine::STARTER_ID_PREFIX)
+                    && !self.engine.sessions.values().any(|s| s.card_id == c.id)
+                    && !self.engine.active_timers.contains_key(&c.id)
+            })
+            .map(|c| c.id.clone())
+            .collect();
+
+        match self.storage.switch_data_dir(new_dir.clone(), &drop_ids) {
+            Ok(report) => {
+                self.config.data_dir = new_dir;
+                self.save_config();
+                self.engine.set_cards(self.storage.cards());
+                self.notes.set_notes(self.storage.notes());
+                self.engine.apply_events(self.storage.session_events());
+                self.refresh_remote_timers();
+                if let Some((w, rx)) = self.storage.start_watcher(ctx.clone()) {
+                    self._watcher = Some(w);
+                    self.sync_rx = Some(rx);
+                }
+                self.show_toast(if report.target_had_data {
+                    "Joined sync folder: this Mac's data was added to what's already there"
+                } else {
+                    "Moved your data to the new folder (the old folder is kept as a backup)"
+                });
+            }
+            Err(err) => {
+                self.show_toast(format!("Could not use folder: {err}"));
+            }
+        }
+    }
+
+    /// Brings in changes other Macs made. This Mac's own pending edits are saved
+    /// first, so nothing local is ever replaced by older data.
+    pub fn reload_from_disk(&mut self) -> bool {
+        self.commit_pending_note_text();
+        self.save_workspace();
+        self.save_notes();
+        let r = self.storage.refresh();
+        if r.items {
+            let cards = self.storage.cards();
+            if !crate::sync::same_items(&cards, &self.engine.cards) {
+                self.engine.set_cards(cards);
+            }
+            let notes = self.storage.notes();
+            if !crate::sync::same_items(&notes, &self.notes.notes) {
+                self.notes.set_notes(notes);
+            }
+        }
+        if r.sessions {
+            self.engine.apply_events(self.storage.session_events());
+        }
+        self.refresh_remote_timers();
+        r.any()
+    }
+
+    fn refresh_remote_timers(&mut self) {
+        if let Ok(remote) = self.storage.load_remote_active_timers() {
+            self.engine.remote_active = remote.cards;
+            self.engine.remote_sessions = remote.sessions;
+        }
+    }
+
+    /// Makes sure text typed into the open note is in the note list before merging.
+    fn commit_pending_note_text(&mut self) {
+        if let Some(id) = self.editing_note_id.clone() {
+            self.notes.set_text(&id, &self.note_draft);
+        }
+    }
+
+    pub fn resolve_recovery_item(&mut self, card_id: &str, action: RecoveryAction) {
+        let now = Utc::now();
+        self.engine.resolve_recovery(card_id, action, now);
+        self.pending_recoveries.retain(|i| i.card_id != card_id);
+        self.last_heartbeat_at = now;
+        self.save_active_timers();
+        self.checkpoint_sessions();
+        if self.pending_recoveries.is_empty() {
+            self.show_toast("Recovered interrupted timer(s)");
+        }
+    }
+
+    fn poll_external_sync(&mut self) {
+        let mut notified = false;
+        if let Some(rx) = &self.sync_rx {
+            while rx.try_recv().is_ok() {
+                notified = true;
+            }
+        }
+        // Cloud drives don't always raise file events, so also check every few seconds
+        let due = self.last_sync_scan.elapsed() >= Duration::from_secs(4);
+        if !(notified || due) {
+            return;
+        }
+        self.last_sync_scan = Instant::now();
+        if self.reload_from_disk() {
+            self.show_toast("Synced updates from your other Mac");
+        }
+    }
+
+    fn handle_heartbeat_and_sleep_detection(&mut self) {
+        if self.engine.running_count() == 0 {
+            self.last_heartbeat_at = Utc::now();
+            return;
+        }
+        let now = Utc::now();
+        let elapsed_since_hb = (now - self.last_heartbeat_at).num_seconds();
+        let gap_threshold = (self.config.recovery_gap_mins.max(1) * 60) as i64;
+
+        if elapsed_since_hb >= gap_threshold && self.pending_recoveries.is_empty() {
+            let items = self
+                .engine
+                .detect_recovery_items(now, self.config.recovery_gap_mins);
+            if !items.is_empty() {
+                self.pending_recoveries = items;
+                self.last_heartbeat_at = now;
+                return;
+            }
+        }
+
+        if elapsed_since_hb >= 60 && self.pending_recoveries.is_empty() {
+            self.engine.touch_heartbeats(now);
+            self.last_heartbeat_at = now;
+            self.save_active_timers();
+        }
+
+        if self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
+            self.checkpoint_sessions();
+        }
+    }
+
+    fn render_toast(&mut self, ctx: &egui::Context, pal: Palette) {
+        if let Some((msg, created)) = &self.toast {
+            if created.elapsed() > Duration::from_secs(3) {
+                self.toast = None;
+                return;
+            }
+            let screen = ctx.screen_rect();
+            let msg = msg.clone();
+            egui::Area::new(Id::new("app_toast_overlay"))
+                .pivot(egui::Align2::CENTER_BOTTOM)
+                .fixed_pos(Pos2::new(screen.center().x, screen.max.y - 24.0))
+                .order(egui::Order::Tooltip)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                        .corner_radius(CornerRadius::same(99))
+                        .shadow(ctx.style().visuals.popup_shadow)
+                        .inner_margin(egui::Margin::symmetric(16, 9))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let (d, _) =
+                                    ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(d.center(), 4.0, pal.running_green);
+                                ui.label(
+                                    RichText::new(msg).size(13.0).color(pal.text_primary),
+                                );
+                            });
+                        });
+                });
+        }
+    }
+}
+
+impl eframe::App for WorkLoggerApp {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        crate::titlebar::align_traffic_lights(frame, 20.0, crate::titlebar::HEADER_HEIGHT as f64);
+        self.poll_external_sync();
+        self.handle_heartbeat_and_sleep_detection();
+
+        if self.viewport_dirty && self.last_viewport_save.elapsed() > Duration::from_millis(1200) {
+            self.save_config();
+            self.viewport_dirty = false;
+            self.last_viewport_save = Instant::now();
+        }
+
+        let pal = Palette::for_mode(self.config.theme);
+        crate::titlebar::pin_content_during_resize(frame, pal.bg_canvas);
+        crate::dock::set_running_badge(if self.config.dock_badge {
+            self.engine.running_count()
+        } else {
+            0
+        });
+
+
+        // Top Bar
+        render_header(ctx, self, pal);
+
+        // Optional Right-Side Session History Drawer
+        render_history_drawer(ctx, self, pal);
+
+        // Main Workspace View
+        match self.active_view {
+            ActiveView::Canvas => render_canvas_view(ctx, self, pal),
+            ActiveView::Notes => render_notes_view(ctx, self, pal),
+            ActiveView::Report => render_report_view(ctx, self, pal),
+        }
+
+        // Modals & Toast
+        render_modals(ctx, self, pal);
+        self.render_toast(ctx, pal);
+
+        // Reactive low-CPU repaint scheduling:
+        // 1 FPS when timers are ticking or toast is active; 0 FPS (zero CPU/GPU!) when completely idle.
+        if self.engine.running_count() > 0 || self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else {
+            // Idle: wake every few seconds only to check the sync folder
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
+
+        // Flush note edits that are still unsaved once typing pauses
+        if self.notes_dirty {
+            if self.last_notes_save.elapsed() > Duration::from_millis(900) {
+                self.save_notes();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(950));
+            }
+        }
+    }
+
+    /// Only the window geometry is persisted by eframe; app data has its own files,
+    /// and restoring transient UI memory (open popups, focus) would be confusing.
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn on_exit(&mut self) {
+        self.commit_note_edit();
+        self.save_notes();
+        self.save_config();
+        self.save_workspace();
+        self.save_active_timers();
+        self.checkpoint_sessions();
+    }
+}

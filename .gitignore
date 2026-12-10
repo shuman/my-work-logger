@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# macOS bundles & system files
+/dist
+*.app
+.DS_Store
+
+# Never commit personal config or synced time logs
+config.toml
+workspace.json
+*.jsonl
+/data
+/sessions
+/active
+.env
+.env.*
