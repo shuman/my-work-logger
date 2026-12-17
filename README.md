@@ -67,7 +67,7 @@ The **Invoices** tab turns tracked time into something you can send to a client.
 
 1. Click **New invoice** (or **Create invoice** on the Report tab), pick the client and the period. Half months and whole months are one click; any two dates work.
 2. The rows are filled in from your time log: **one row per day and task**. Sessions with the same memo on the same day are added up, and a ticket key in the memo (`OIP-16`, `YPI-14184`) gets its own Ticket column.
-3. **Click any text to change it**: number, issue date, From, Bill to, period, rate, any row's date, ticket, description or hours, and the notes. There is no edit form and nothing to save; hours take `1.5`, `1h 30m` or `1:30`, dates take `3 Dec` or `2026-12-03`. Add rows of your own or remove rows with the ×.
+3. **Click any text to change it**: number, issue date, From, Bill to, period, rate, any row's date, ticket, description or hours, and the notes. There is no edit form and nothing to save; hours take `1.5`, `1h 30m` or `1:30`; dates take `3 Dec` or `2026-12-03`, or pick the day from the calendar that opens under the field. **From** and **Bill to** take as many lines as you need (Enter starts a new one). Add rows of your own or remove rows with the ×. Rows stay in date order: one whose date you changed moves to its place a moment after you leave its fields, not while you are still typing in it.
 4. **Export PDF** (or CSV) and send it. Then **Mark as sent**.
 
 - **Draft → Sent → Paid.** A sent or paid invoice is **locked** so it stays exactly as the client received it. **Unlock** puts it back to draft. Only drafts can be deleted.
@@ -76,7 +76,7 @@ The **Invoices** tab turns tracked time into something you can send to a client.
 - **Rounding** is per row: exact, or to the nearest 0.25 h, 0.5 h or 1 h. Changing it later re-rounds the rows that came from tracked time and leaves hours you typed alone.
 - **Rebuild from log** refills a draft's tracked rows for its period (after you fixed a session, say). Rows you added by hand are kept.
 - **One rate per invoice.** It starts as the rate most of the time was tracked at; if the client's boxes use different rates the dialog says so, and you can change the rate or the hours on the invoice.
-- A new invoice continues your numbering (`INV-001`, `INV-002`, or whatever style you typed last) and copies **From** and the notes from your last invoice, and **Bill to** from that client's last one.
+- A new invoice is numbered `INV-2026-001`, `INV-2026-002`, … with the count starting again each year. Type a number in your own style and the next invoice continues that instead (`YPI-0041` → `YPI-0042`). It also copies **From** and the notes from your last invoice, and **Bill to** from that client's last one.
 - Invoices sync between your Macs and are part of every backup, like boxes and notes.
 - The PDF uses the standard Helvetica fonts, so it covers Western European text; other scripts and symbols such as `৳` are replaced (`৳` becomes `Tk`).
 

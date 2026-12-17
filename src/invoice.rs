@@ -42,7 +42,8 @@ impl BuiltLines {
 }
 
 fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    // Adding zero turns the -0.0 an empty sum gives into a plain 0
+    (v * 100.0).round() / 100.0 + 0.0
 }
 
 /// One row per day and task: sessions with the same memo on the same day are
@@ -203,7 +204,7 @@ pub fn new_invoice(
         .unwrap_or_else(|| client.to_string());
     Invoice {
         id: Uuid::new_v4().to_string(),
-        number: next_number(existing),
+        number: next_number(existing, today),
         from: from.to_string(),
         bill_to,
         client: client.to_string(),
@@ -236,9 +237,17 @@ pub fn blank_line(date: Option<NaiveDate>) -> InvoiceLine {
     }
 }
 
-/// The number after the highest one in use, keeping its prefix and zero padding
-/// ("INV-007" → "INV-008", "2026/12" → "2026/13").
-pub fn next_number(existing: &[Invoice]) -> String {
+/// The number for a new invoice. The first one is "INV-2026-001": a prefix, the
+/// year it is issued in, and a count that starts again each year. After that the
+/// newest invoice decides the style, so a number typed by hand is continued
+/// ("YPI-0041" → "YPI-0042", "2026/12" → "2026/13"). A year inside the number
+/// moves on with the calendar ("INV-2026-031" → "INV-2027-001").
+///
+/// The plain "INV-007" this app numbered with at first is not continued: it
+/// moves to the format above and keeps its count ("INV-2026-008").
+pub fn next_number(existing: &[Invoice], today: NaiveDate) -> String {
+    const OLD_PREFIX: &str = "INV-";
+    const OLD_WIDTH: usize = 3;
     fn split(number: &str) -> Option<(&str, u64, usize)> {
         let digits = number.chars().rev().take_while(char::is_ascii_digit).count();
         if digits == 0 {
@@ -247,22 +256,49 @@ pub fn next_number(existing: &[Invoice]) -> String {
         let (prefix, tail) = number.split_at(number.len() - digits);
         Some((prefix, tail.parse().ok()?, digits))
     }
-    existing
+    let newest = existing
         .iter()
-        .filter_map(|i| split(i.number.trim()).map(|parts| (i.created_at, parts)))
+        .filter_map(|i| split(i.number.trim()).map(|parts| (i, parts)))
         // The newest invoice decides the style; among equals the highest number
-        .max_by_key(|(created, (_, n, _))| (*created, *n))
-        .map(|(_, (prefix, _, width))| {
-            let highest = existing
-                .iter()
-                .filter_map(|i| split(i.number.trim()))
-                .filter(|(p, _, _)| *p == prefix)
-                .map(|(_, n, _)| n)
-                .max()
-                .unwrap_or(0);
-            format!("{prefix}{:0width$}", highest + 1)
-        })
-        .unwrap_or_else(|| "INV-001".to_string())
+        .max_by_key(|(i, (_, n, _))| (i.created_at, *n));
+    let Some((newest, (prefix, _, width))) = newest else {
+        return format!("INV-{}-001", today.year());
+    };
+    let (was, now) = (newest.issued_on.year().to_string(), today.year().to_string());
+    let old_style = prefix == OLD_PREFIX && width == OLD_WIDTH;
+    let prefix = if old_style {
+        format!("{OLD_PREFIX}{now}-")
+    } else if was != now && prefix.contains(&was) {
+        prefix.replace(&was, &now)
+    } else {
+        prefix.to_string()
+    };
+    let highest = existing
+        .iter()
+        .filter_map(|i| split(i.number.trim()))
+        // Old-style numbers count too when the count is carried over from them
+        .filter(|(p, _, w)| *p == prefix || (old_style && *p == OLD_PREFIX && *w == OLD_WIDTH))
+        .map(|(_, n, _)| n)
+        .max()
+        .unwrap_or(0);
+    format!("{prefix}{:0width$}", highest + 1)
+}
+
+/// Rows in date order, rows without a date last. Rows of the same day keep the
+/// order they were in.
+pub fn sort_lines(inv: &mut Invoice) {
+    inv.lines.sort_by_key(line_order);
+}
+
+/// True when the rows are in the order [`sort_lines`] gives.
+pub fn lines_sorted(inv: &Invoice) -> bool {
+    inv.lines
+        .windows(2)
+        .all(|pair| line_order(&pair[0]) <= line_order(&pair[1]))
+}
+
+fn line_order(line: &InvoiceLine) -> (bool, Option<NaiveDate>) {
+    (line.date.is_none(), line.date)
 }
 
 /// "01 Dec 2026 – 15 Dec 2026"
@@ -563,7 +599,7 @@ mod tests {
             lines: first.lines[..1].to_vec(),
             ..Default::default()
         }, dec(16), at(16, 0, 0));
-        assert_eq!(inv.number, "INV-001");
+        assert_eq!(inv.number, "INV-2026-001");
 
         let taken: HashSet<String> = invoiced_sessions(std::slice::from_ref(&inv), None).into_keys().collect();
         let second = build_lines(&engine, &source(&taken, HoursRounding::Exact));
@@ -612,11 +648,65 @@ mod tests {
             inv.number = number.to_string();
             inv
         };
-        assert_eq!(next_number(&[]), "INV-001");
-        assert_eq!(next_number(&[mk("INV-007", 1), mk("INV-003", 2)]), "INV-008");
-        assert_eq!(next_number(&[mk("INV-007", 1), mk("2026/12", 2)]), "2026/13");
-        assert_eq!(next_number(&[mk("First one", 1)]), "INV-001");
-        assert_eq!(next_number(&[mk("99", 1)]), "100");
+        let today = dec(20);
+        assert_eq!(next_number(&[], today), "INV-2026-001");
+        assert_eq!(next_number(&[mk("INV-2026-001", 1)], today), "INV-2026-002");
+        assert_eq!(next_number(&[mk("INV-0007", 1), mk("INV-0003", 2)], today), "INV-0008");
+        assert_eq!(next_number(&[mk("INV-007", 1), mk("2026/12", 2)], today), "2026/13");
+        assert_eq!(next_number(&[mk("YPI-0041", 1)], today), "YPI-0042");
+        assert_eq!(next_number(&[mk("First one", 1)], today), "INV-2026-001");
+        assert_eq!(next_number(&[mk("99", 1)], today), "100");
+    }
+
+    #[test]
+    fn the_first_plain_numbers_move_to_the_format_with_a_year() {
+        let mk = |number: &str, day: u32| {
+            let mut inv = new_invoice(&[], "C", "", "", "$", dec(1), dec(2), HoursRounding::Exact, BuiltLines::default(), dec(day), at(day, 0, 0));
+            inv.number = number.to_string();
+            inv
+        };
+        let today = dec(20);
+        // The count carries over, so no number is given twice
+        assert_eq!(next_number(&[mk("INV-001", 1)], today), "INV-2026-002");
+        assert_eq!(next_number(&[mk("INV-007", 1), mk("INV-003", 2)], today), "INV-2026-008");
+        // From there on it is an ordinary series
+        let series = [mk("INV-001", 1), mk("INV-002", 2), mk("INV-2026-003", 3)];
+        assert_eq!(next_number(&series, today), "INV-2026-004");
+        // A number already taken in the new format is not handed out again
+        assert_eq!(next_number(&[mk("INV-2026-005", 1), mk("INV-002", 2)], today), "INV-2026-006");
+    }
+
+    #[test]
+    fn a_year_in_the_number_moves_on_with_the_calendar() {
+        let mk = |number: &str, day: u32| {
+            let mut inv = new_invoice(&[], "C", "", "", "$", dec(1), dec(2), HoursRounding::Exact, BuiltLines::default(), dec(day), at(day, 0, 0));
+            inv.number = number.to_string();
+            inv
+        };
+        let january = NaiveDate::from_ymd_opt(2027, 1, 4).unwrap();
+        assert_eq!(next_number(&[mk("INV-2026-031", 16)], january), "INV-2027-001");
+        assert_eq!(next_number(&[mk("2026/12", 16)], january), "2027/01");
+        // Already invoiced in the new year: the count carries on
+        let mut first = mk("INV-2027-001", 17);
+        first.issued_on = january;
+        assert_eq!(next_number(&[mk("INV-2026-031", 16), first], january), "INV-2027-002");
+        // No year in the number: nothing to move on
+        assert_eq!(next_number(&[mk("YPI-0041", 16)], january), "YPI-0042");
+    }
+
+    #[test]
+    fn rows_sort_by_day_and_keep_their_order_within_one() {
+        let mut inv = new_invoice(&[], "C", "", "", "$", dec(1), dec(9), HoursRounding::Exact, BuiltLines::default(), dec(9), at(9, 0, 0));
+        for (day, text) in [(Some(5), "b"), (None, "note"), (Some(3), "a"), (Some(5), "c")] {
+            let mut line = blank_line(day.map(dec));
+            line.description = text.into();
+            inv.lines.push(line);
+        }
+        assert!(!lines_sorted(&inv));
+        sort_lines(&mut inv);
+        let order: Vec<_> = inv.lines.iter().map(|l| l.description.as_str()).collect();
+        assert_eq!(order, vec!["a", "b", "c", "note"]);
+        assert!(lines_sorted(&inv));
     }
 
     #[test]
@@ -652,6 +742,10 @@ mod tests {
         assert_eq!(format_hours(5.5), "5.5");
         assert_eq!(format_hours(5.27), "5.27");
         assert_eq!(format_hours(0.0), "0");
+        // An invoice without rows totals nought, not "-0"
+        let empty = new_invoice(&[], "C", "", "", "$", dec(1), dec(2), HoursRounding::Exact, BuiltLines::default(), dec(2), at(2, 0, 0));
+        assert_eq!(format_hours(empty.total_hours()), "0");
+        assert_eq!(format_hours(-0.0), "0");
         assert_eq!(format_money(1025.0), "1,025.00");
         assert_eq!(format_money(2081.754), "2,081.75");
         assert_eq!(format_money(1234567.5), "1,234,567.50");

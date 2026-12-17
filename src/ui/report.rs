@@ -5,7 +5,7 @@ use crate::export::{export_memo_summary_csv, export_report_csv};
 use crate::model::MemoGroup;
 use crate::ui::modals::segmented_option;
 use crate::model::{format_hms, format_short_hm, time_span_label, BillableFilter, DateRangePreset, RoundingRule};
-use crate::ui::theme::{bold, date_field, duration_field, delete_icon_button, mix_color, parse_hex_color, Palette};
+use crate::ui::theme::{bold, ButtonFx, date_field, duration_field, delete_icon_button, mix_color, parse_hex_color, Palette};
 use chrono::{Datelike, NaiveDate, Utc};
 use eframe::egui::{self, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 
@@ -110,7 +110,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                         .fill(pal.primary)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(0.0, 34.0));
+                        .min_size(Vec2::new(0.0, 34.0))
+                        .fx(8);
                         if ui.add(csv_btn).clicked() {
                             trigger_csv_export = true;
                         }
@@ -124,7 +125,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                         .fill(pal.bg_elevated)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(0.0, 34.0));
+                        .min_size(Vec2::new(0.0, 34.0))
+                        .fx(8);
                         if ui
                             .add(invoice_btn)
                             .on_hover_text("An invoice for this period: one row per day and task")
@@ -142,7 +144,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                         .fill(pal.bg_elevated)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(0.0, 34.0));
+                        .min_size(Vec2::new(0.0, 34.0))
+                        .fx(8);
                         if ui.add(manual_btn).clicked() {
                             open_manual_modal = true;
                         }
@@ -707,7 +710,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                                             .color(pal.primary_text),
                                                     )
                                                     .fill(pal.primary)
-                                                    .min_size(Vec2::new(76.0, 34.0));
+                                                    .min_size(Vec2::new(76.0, 34.0))
+                                                    .fx(8);
                                                     if let (true, Some(m), Ok(day)) = (
                                                         ui.add_enabled(mins.is_some() && date.is_ok(), save).clicked(),
                                                         mins,
@@ -723,7 +727,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                                     if ui
                                                         .add(
                                                             egui::Button::new("Cancel")
-                                                                .min_size(Vec2::new(76.0, 34.0)),
+                                                                .min_size(Vec2::new(76.0, 34.0))
+                                                                .fx(8),
                                                         )
                                                         .clicked()
                                                     {
@@ -792,7 +797,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                                             .fill(pal.bg_elevated)
                                                             .stroke(Stroke::NONE)
                                                             .corner_radius(CornerRadius::same(7))
-                                                            .min_size(Vec2::new(54.0, 30.0));
+                                                            .min_size(Vec2::new(54.0, 30.0))
+                                                            .fx(7);
                                                             if ui.add(edit_btn).clicked() {
                                                                 app.editing_session_id =
                                                                     Some(sid.clone());
@@ -939,7 +945,8 @@ fn range_pill(
     })
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(7))
-    .min_size(Vec2::new(84.0, 28.0));
+    .min_size(Vec2::new(84.0, 28.0))
+    .fx(7);
     if ui.add(btn).clicked() {
         on_click();
     }

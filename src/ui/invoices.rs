@@ -7,7 +7,8 @@ use crate::model::{format_hms, parse_date_loose, HoursRounding, Invoice, Invoice
 use crate::ui::modals::{primary_btn, secondary_btn, segmented_option};
 use crate::ui::report::kpi_card;
 use crate::ui::theme::{
-    bold, close_icon_button, date_field, delete_icon_button, mix_color, render_modal_scrim, Palette,
+    bold, close_icon_button, date_field, delete_icon_button, mix_color, render_modal_scrim,
+    ButtonFx, FxButton, Palette,
 };
 use chrono::{Datelike, Duration, NaiveDate};
 use eframe::egui::{
@@ -81,12 +82,13 @@ fn status_chip(ui: &mut egui::Ui, status: InvoiceStatus, pal: Palette) {
         });
 }
 
-fn small_btn(label: &str, pal: Palette) -> egui::Button<'_> {
+fn small_btn(label: &str, pal: Palette) -> FxButton<'_> {
     egui::Button::new(RichText::new(label).size(12.5).color(pal.text_primary))
         .fill(pal.bg_elevated)
         .stroke(Stroke::new(1.0_f32, pal.border))
         .corner_radius(CornerRadius::same(7))
         .min_size(Vec2::new(54.0, 30.0))
+        .fx(7)
 }
 
 // ------------------------------------------------------------------- the list
@@ -370,7 +372,8 @@ fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::new(1.0_f32, pal.border))
                 .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(0.0, 34.0)),
+                .min_size(Vec2::new(0.0, 34.0))
+                .fx(8),
             )
             .clicked()
         {
@@ -477,6 +480,10 @@ fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
         );
     }
 
+    if action.is_some() && !locked {
+        // Leaving or exporting doesn't wait for the pause before rows are sorted
+        crate::invoice::sort_lines(&mut inv);
+    }
     if inv != app.invoices[idx] {
         app.invoices[idx] = inv;
         app.invoice_edited();
@@ -598,8 +605,9 @@ enum Lines {
     One,
     /// Wraps over several lines; Enter finishes, Shift+Enter breaks the line
     Wrapping,
-    /// Free text; Enter breaks the line
-    Free,
+    /// Free text; Enter breaks the line and the box grows with it. Starts with
+    /// room for this many lines.
+    Free(usize),
 }
 
 /// Text edited in place. Returns true when it changed.
@@ -624,7 +632,7 @@ fn text_cell(
             Lines::Wrapping => egui::TextEdit::multiline(text)
                 .desired_rows(1)
                 .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
-            Lines::Free => egui::TextEdit::multiline(text).desired_rows(1),
+            Lines::Free(rows) => egui::TextEdit::multiline(text).desired_rows(rows),
         };
         let resp = ui.add(
             edit.id(id)
@@ -661,6 +669,18 @@ fn value_cell(
         static_cell(ui, shown, width, style);
         return None;
     }
+    value_edit(ui, id, shown, width, style, pal).0
+}
+
+/// The editable form of [`value_cell`], with the text box's response.
+fn value_edit(
+    ui: &mut egui::Ui,
+    id: Id,
+    shown: &str,
+    width: f32,
+    style: &CellStyle,
+    pal: Palette,
+) -> (Option<String>, egui::Response) {
     let typed = ui.data(|d| d.get_temp::<String>(id));
     let mut buf = typed.clone().unwrap_or_else(|| shown.to_string());
     let resp = cell_visuals(ui, pal, |ui| {
@@ -678,14 +698,310 @@ fn value_cell(
     });
     if resp.lost_focus() {
         ui.data_mut(|d| d.remove::<String>(id));
-        return (buf != shown).then_some(buf);
+        return ((buf != shown).then_some(buf), resp);
     }
     if resp.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, buf));
     } else if typed.is_some() {
         ui.data_mut(|d| d.remove::<String>(id));
     }
-    None
+    (None, resp)
+}
+
+/// Which date cell has its calendar open, and the month it shows.
+#[derive(Clone)]
+struct Calendar {
+    cell: Id,
+    month: NaiveDate,
+}
+
+fn calendar_id() -> Id {
+    Id::new("invoice_calendar")
+}
+
+/// True while a date cell's calendar is open.
+fn calendar_open(ui: &egui::Ui) -> bool {
+    ui.data(|d| d.get_temp::<Calendar>(calendar_id())).is_some()
+}
+
+fn first_of_month(day: NaiveDate) -> NaiveDate {
+    day.with_day(1).unwrap_or(day)
+}
+
+fn shift_month(month: NaiveDate, by: i32) -> NaiveDate {
+    let index = month.year() * 12 + month.month0() as i32 + by;
+    NaiveDate::from_ymd_opt(index.div_euclid(12), index.rem_euclid(12) as u32 + 1, 1).unwrap_or(month)
+}
+
+/// A date edited in place: type it ("3 Dec", "2026-12-03") or pick it from the
+/// calendar that opens under the cell. Returns the new value when it changed;
+/// `Some(None)` means the date was cleared, which only `may_be_empty` cells allow.
+#[allow(clippy::too_many_arguments)]
+fn date_cell(
+    ui: &mut egui::Ui,
+    id: Id,
+    date: Option<NaiveDate>,
+    width: f32,
+    style: &CellStyle,
+    may_be_empty: bool,
+    locked: bool,
+    today: NaiveDate,
+    pal: Palette,
+) -> Option<Option<NaiveDate>> {
+    let shown = date_text(date);
+    if locked {
+        static_cell(ui, &shown, width, style);
+        return None;
+    }
+    let (typed, resp) = value_edit(ui, id, &shown, width, style, pal);
+    let mut out = None;
+    if let Some(typed) = typed {
+        if typed.trim().is_empty() {
+            if may_be_empty {
+                out = Some(None);
+            }
+        } else if let Some(day) = parse_date_loose(&typed, today) {
+            out = Some(Some(day));
+        }
+    }
+
+    let mut cal = ui
+        .data(|d| d.get_temp::<Calendar>(calendar_id()))
+        .filter(|c| c.cell == id);
+    // Opens on arriving in the cell, by click or by Tab, and on a click after
+    // it was closed with Escape
+    let opened = cal.is_none() && (resp.gained_focus() || resp.clicked());
+    if opened {
+        cal = Some(Calendar {
+            cell: id,
+            month: first_of_month(date.unwrap_or(today)),
+        });
+    }
+    // Another cell's calendar, or none: nothing more to do here
+    let Some(mut cal) = cal else {
+        return out;
+    };
+
+    // What is being typed shows in the calendar as soon as it reads as a date
+    let typing = ui
+        .data(|d| d.get_temp::<String>(id))
+        .and_then(|text| parse_date_loose(&text, today));
+    if let (true, Some(day)) = (resp.changed(), typing) {
+        cal.month = first_of_month(day);
+    }
+    let marked = out.flatten().or(typing).or(date);
+    let (picked, popup) = calendar_popup(ui, &mut cal, resp.rect, style.align, marked, today, pal);
+
+    let pressed_outside = ui.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|pos| !popup.contains(pos) && !resp.rect.contains(pos))
+    });
+    // The Tab that brought the focus here is not a key to close on
+    let key_ended = !opened
+        && ui.input(|i| {
+            i.key_pressed(Key::Escape) || i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab)
+        });
+    let focus_moved = ui.memory(|m| m.focused()).is_some_and(|f| f != id);
+    let close = picked.is_some()
+        || pressed_outside
+        || key_ended
+        || focus_moved
+        || !ui.is_rect_visible(resp.rect);
+
+    if let Some(day) = picked {
+        out = Some(Some(day));
+        ui.data_mut(|d| d.remove::<String>(id));
+        ui.memory_mut(|m| m.surrender_focus(id));
+    }
+    ui.data_mut(|d| {
+        if close {
+            d.remove::<Calendar>(calendar_id());
+        } else {
+            d.insert_temp(calendar_id(), cal);
+        }
+    });
+    out
+}
+
+/// The month grid under a date cell. Returns the day clicked, if any, and where
+/// the popup sits.
+fn calendar_popup(
+    ui: &egui::Ui,
+    cal: &mut Calendar,
+    anchor: egui::Rect,
+    align: Align,
+    marked: Option<NaiveDate>,
+    today: NaiveDate,
+    pal: Palette,
+) -> (Option<NaiveDate>, egui::Rect) {
+    const DAY: Vec2 = Vec2::new(34.0, 30.0);
+    const GAP: f32 = 2.0;
+    const PAD: f32 = 10.0;
+    const WEEKDAYS_H: f32 = 20.0;
+    const TODAY_H: f32 = 28.0;
+    let grid_w = DAY.x * 7.0 + GAP * 6.0;
+    // Month row, weekdays, six weeks, a little air, the Today button
+    let height = PAD * 2.0 + DAY.y + WEEKDAYS_H + DAY.y * 6.0 + 4.0 + TODAY_H + GAP * 9.0;
+    let mut picked = None;
+
+    // Under the cell; above it when the window ends too soon
+    let screen = ui.ctx().screen_rect();
+    let below = screen.bottom() - anchor.bottom();
+    let above = anchor.top() - screen.top();
+    let up = below < height + 8.0 && above > below;
+    let x = if align == Align::RIGHT { anchor.right() } else { anchor.left() };
+    let h_align = if align == Align::RIGHT { Align::RIGHT } else { Align::LEFT };
+    let (pivot, pos) = if up {
+        (egui::Align2([h_align, Align::BOTTOM]), egui::pos2(x, anchor.top() - 4.0))
+    } else {
+        (egui::Align2([h_align, Align::TOP]), egui::pos2(x, anchor.bottom() + 4.0))
+    };
+    let area = egui::Area::new(Id::new("invoice_calendar_popup"))
+        .order(egui::Order::Foreground)
+        .pivot(pivot)
+        .fixed_pos(pos)
+        .constrain(true)
+        // Clicks stop here, but Tab passes the popup by
+        .sense(egui::Sense::CLICK)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(pal.bg_elevated)
+                .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                .corner_radius(CornerRadius::same(12))
+                .shadow(egui::Shadow {
+                    offset: [0, 8],
+                    blur: 22,
+                    spread: 0,
+                    color: Color32::from_black_alpha(70),
+                })
+                .inner_margin(egui::Margin::same(PAD as i8))
+                .show(ui, |ui| {
+                    ui.set_width(grid_w);
+                    ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+
+                    // Everything in here takes clicks but never the keyboard
+                    // focus, so Tab goes from the date straight to the next cell
+
+                    // ---- Month, with a step either way ----
+                    let nav = |label: &'static str| {
+                        egui::Button::new(RichText::new(label).size(16.0).color(pal.text_primary))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::splat(DAY.y))
+                            .sense(egui::Sense::CLICK)
+                            .fx(7)
+                    };
+                    ui.horizontal(|ui| {
+                        if ui.add(nav("‹")).on_hover_text("Earlier month").clicked() {
+                            cal.month = shift_month(cal.month, -1);
+                        }
+                        let (title, _) = ui.allocate_exact_size(
+                            Vec2::new(grid_w - (DAY.y + GAP) * 2.0, DAY.y),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            title.center(),
+                            egui::Align2::CENTER_CENTER,
+                            cal.month.format("%B %Y").to_string(),
+                            FontId::new(13.5, bold()),
+                            pal.text_primary,
+                        );
+                        if ui.add(nav("›")).on_hover_text("Later month").clicked() {
+                            cal.month = shift_month(cal.month, 1);
+                        }
+                    });
+
+                    // ---- Weekdays ----
+                    ui.horizontal(|ui| {
+                        for name in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
+                            let (cell, _) = ui
+                                .allocate_exact_size(Vec2::new(DAY.x, WEEKDAYS_H), egui::Sense::hover());
+                            ui.painter().text(
+                                cell.center(),
+                                egui::Align2::CENTER_CENTER,
+                                name,
+                                FontId::new(10.5, bold()),
+                                pal.text_muted,
+                            );
+                        }
+                    });
+
+                    // ---- Six weeks, so the popup never changes height ----
+                    let lead = cal.month.weekday().num_days_from_monday() as i64;
+                    let first = cal.month - Duration::days(lead);
+                    for week in 0..6 {
+                        ui.horizontal(|ui| {
+                            for weekday in 0..7 {
+                                let day = first + Duration::days(week * 7 + weekday);
+                                let (cell, resp) =
+                                    ui.allocate_exact_size(DAY, egui::Sense::CLICK);
+                                let chosen = marked == Some(day);
+                                let hot = resp.hovered();
+                                let round = CornerRadius::same(8);
+                                if chosen {
+                                    ui.painter().rect_filled(cell, round, pal.primary);
+                                } else if hot {
+                                    ui.painter().rect_filled(cell, round, pal.hover_fill());
+                                }
+                                if day == today && !chosen {
+                                    ui.painter().rect_stroke(
+                                        cell.shrink(0.5),
+                                        round,
+                                        Stroke::new(1.0_f32, pal.primary),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                let color = if chosen {
+                                    pal.primary_text
+                                } else if day.month() == cal.month.month() {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_muted
+                                };
+                                ui.painter().text(
+                                    cell.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    day.day().to_string(),
+                                    FontId::proportional(13.0),
+                                    color,
+                                );
+                                if hot {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    picked = Some(day);
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(4.0);
+                    let today_btn = egui::Button::new(
+                        RichText::new(format!("Today, {}", today.format("%-d %b")))
+                            .size(12.5)
+                            .color(pal.text_secondary),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(grid_w, TODAY_H))
+                    .sense(egui::Sense::CLICK)
+                    .fx(7);
+                    let centered = egui::Layout::centered_and_justified(egui::Direction::LeftToRight);
+                    let clicked = ui
+                        .allocate_ui_with_layout(Vec2::new(grid_w, TODAY_H), centered, |ui| {
+                            ui.add(today_btn).clicked()
+                        })
+                        .inner;
+                    if clicked {
+                        picked = Some(today);
+                    }
+                });
+        });
+    (picked, area.response.rect)
 }
 
 fn caption(ui: &mut egui::Ui, text: &str, pal: Palette) {
@@ -706,6 +1022,40 @@ fn cell_caption(ui: &mut egui::Ui, text: &str, pal: Palette) {
 
 fn date_text(date: Option<NaiveDate>) -> String {
     date.map(|d| d.format("%d %b %Y").to_string()).unwrap_or_default()
+}
+
+/// How long the sheet is left alone before rows fall into date order.
+const SORT_PAUSE: f64 = 0.6;
+
+/// Puts rows back in date order, but never under the user's hands: a row whose
+/// date changed stays where it is while any field is being edited or a calendar
+/// is open, and for a short pause after, so it can be seen before it moves.
+fn settle_row_order(ui: &egui::Ui, inv: &mut Invoice, base: Id, locked: bool) {
+    // When the rows were first seen out of order with nothing being edited, and
+    // whether something was being edited on the frame before this one
+    type Waiting = (f64, bool);
+    let key = base.with("rows_out_of_order");
+    if locked || crate::invoice::lines_sorted(inv) {
+        ui.data_mut(|d| d.remove::<Waiting>(key));
+        return;
+    }
+    let now = ui.input(|i| i.time);
+    let editing = ui.memory(|m| m.focused()).is_some() || calendar_open(ui);
+    let since = match ui.data(|d| d.get_temp::<Waiting>(key)) {
+        Some((since, false)) if !editing => since,
+        // Still editing, or only just stopped: the pause starts now
+        _ => now,
+    };
+    let waited = now - since;
+    if !editing && waited >= SORT_PAUSE {
+        crate::invoice::sort_lines(inv);
+        ui.data_mut(|d| d.remove::<Waiting>(key));
+    } else {
+        ui.data_mut(|d| d.insert_temp::<Waiting>(key, (since, editing)));
+        let left = (SORT_PAUSE - waited).max(0.0) + 0.02;
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+    }
 }
 
 fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, pal: Palette) {
@@ -739,18 +1089,18 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            if let Some(typed) = value_cell(
+                            if let Some(Some(day)) = date_cell(
                                 ui,
                                 base.with("issued"),
-                                &date_text(Some(inv.issued_on)),
+                                Some(inv.issued_on),
                                 112.0,
                                 &CellStyle::new(13.0, secondary).right(),
+                                false,
                                 locked,
+                                today,
                                 pal,
                             ) {
-                                if let Some(d) = parse_date_loose(&typed, today) {
-                                    inv.issued_on = d;
-                                }
+                                inv.issued_on = day;
                             }
                             ui.label(RichText::new("Issued").size(13.0).color(pal.text_muted));
                         });
@@ -776,7 +1126,7 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
                 &mut inv.from,
                 half,
                 &CellStyle::new(14.0, primary).hint("Your name\nAddress, email, tax ID…"),
-                Lines::Free,
+                Lines::Free(2),
                 locked,
                 pal,
             );
@@ -791,7 +1141,7 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
                 &mut inv.bill_to,
                 half,
                 &CellStyle::new(14.0, primary).hint("Client name\nAddress, contact…"),
-                Lines::Free,
+                Lines::Free(2),
                 locked,
                 pal,
             );
@@ -814,32 +1164,32 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         let style = CellStyle::new(14.0, primary).bold();
-                        if let Some(typed) = value_cell(
+                        if let Some(Some(day)) = date_cell(
                             ui,
                             base.with("period_start"),
-                            &date_text(Some(inv.period_start)),
+                            Some(inv.period_start),
                             98.0,
                             &style,
+                            false,
                             locked,
+                            today,
                             pal,
                         ) {
-                            if let Some(d) = parse_date_loose(&typed, today) {
-                                inv.period_start = d;
-                            }
+                            inv.period_start = day;
                         }
                         ui.label(RichText::new("–").size(14.0).color(pal.text_muted));
-                        if let Some(typed) = value_cell(
+                        if let Some(Some(day)) = date_cell(
                             ui,
                             base.with("period_end"),
-                            &date_text(Some(inv.period_end)),
+                            Some(inv.period_end),
                             98.0,
                             &style,
+                            false,
                             locked,
+                            today,
                             pal,
                         ) {
-                            if let Some(d) = parse_date_loose(&typed, today) {
-                                inv.period_end = d;
-                            }
+                            inv.period_end = day;
                         }
                     });
                 });
@@ -948,7 +1298,6 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
     hairline(ui, pal.border_strong);
 
     let mut remove: Option<usize> = None;
-    let mut resort = false;
     let mut prev_date: Option<Option<NaiveDate>> = None;
     for (i, line) in inv.lines.iter_mut().enumerate() {
         let cell = base.with(("line", &line.id));
@@ -962,22 +1311,18 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
             } else {
                 CellStyle::new(13.5, pal.text_muted)
             };
-            if let Some(typed) = value_cell(
+            if let Some(day) = date_cell(
                 ui,
                 cell.with("date"),
-                &date_text(line.date),
+                line.date,
                 date_w,
                 &date_style.hint("Date"),
+                true,
                 locked,
+                today,
                 pal,
             ) {
-                if typed.trim().is_empty() {
-                    line.date = None;
-                    resort = true;
-                } else if let Some(d) = parse_date_loose(&typed, today) {
-                    line.date = Some(d);
-                    resort = true;
-                }
+                line.date = day;
             }
             text_cell(
                 ui,
@@ -1058,10 +1403,7 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
     if let Some(i) = remove {
         inv.lines.remove(i);
     }
-    if resort {
-        // Days in order; rows without a date at the end
-        inv.lines.sort_by_key(|l| (l.date.is_none(), l.date));
-    }
+    settle_row_order(ui, inv, base, locked);
 
     ui.add_space(10.0);
     ui.horizontal_top(|ui| {
@@ -1072,7 +1414,8 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
                         .fill(pal.bg_elevated)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(0.0, 32.0)),
+                        .min_size(Vec2::new(0.0, 32.0))
+                        .fx(8),
                 )
                 .clicked()
         {
@@ -1125,7 +1468,7 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
         &mut inv.notes,
         notes_w,
         &CellStyle::new(13.5, secondary).hint("Payment details, due date, a thank-you…"),
-        Lines::Free,
+        Lines::Free(2),
         locked,
         pal,
     );
@@ -1492,5 +1835,99 @@ fn confirm_dialog(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
         }
     } else if close {
         app.invoice_confirm = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::invoice::{lines_sorted, new_invoice, BuiltLines};
+
+    /// A draft whose second row was just given an earlier date than the first.
+    fn out_of_order() -> Invoice {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let now = day(9).and_hms_opt(8, 0, 0).unwrap().and_utc();
+        let mut inv = new_invoice(
+            &[],
+            "Client",
+            "",
+            "",
+            "$",
+            day(1),
+            day(9),
+            HoursRounding::Exact,
+            BuiltLines::default(),
+            day(9),
+            now,
+        );
+        inv.lines = vec![blank_line(Some(day(5))), blank_line(Some(day(3)))];
+        inv
+    }
+
+    /// One frame of a sheet at `time`, with or without a text field in focus.
+    fn frame(ctx: &egui::Context, time: f64, editing: bool, inv: &mut Invoice) {
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut text = String::new();
+                let field = ui.add(egui::TextEdit::singleline(&mut text).id(Id::new("field")));
+                if editing {
+                    field.request_focus();
+                } else {
+                    field.surrender_focus();
+                }
+                settle_row_order(ui, inv, Id::new("sheet"), false);
+            });
+        });
+    }
+
+    #[test]
+    fn rows_fall_into_order_only_after_a_pause() {
+        let ctx = egui::Context::default();
+        let mut inv = out_of_order();
+        frame(&ctx, 10.0, false, &mut inv);
+        assert!(!lines_sorted(&inv), "not on the spot");
+        frame(&ctx, 10.0 + SORT_PAUSE * 0.5, false, &mut inv);
+        assert!(!lines_sorted(&inv), "not halfway through the pause");
+        frame(&ctx, 10.0 + SORT_PAUSE + 0.05, false, &mut inv);
+        assert!(lines_sorted(&inv), "once the pause is over");
+    }
+
+    #[test]
+    fn rows_stay_put_while_a_field_is_being_edited() {
+        let ctx = egui::Context::default();
+        let mut inv = out_of_order();
+        for step in 0..40 {
+            frame(&ctx, 10.0 + step as f64 * 0.5, true, &mut inv);
+        }
+        assert!(!lines_sorted(&inv), "20 s in a field and the row has not moved");
+        // Leaving the field starts the pause; it does not count the time spent typing
+        frame(&ctx, 30.0, false, &mut inv);
+        assert!(!lines_sorted(&inv));
+        frame(&ctx, 30.0 + SORT_PAUSE * 0.5, false, &mut inv);
+        assert!(!lines_sorted(&inv));
+        frame(&ctx, 30.0 + SORT_PAUSE + 0.05, false, &mut inv);
+        assert!(lines_sorted(&inv));
+    }
+
+    #[test]
+    fn a_locked_invoice_keeps_its_rows_as_they_are() {
+        let ctx = egui::Context::default();
+        let mut inv = out_of_order();
+        for time in [10.0, 12.0, 14.0] {
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    settle_row_order(ui, &mut inv, Id::new("sheet"), true);
+                });
+            });
+        }
+        assert!(!lines_sorted(&inv));
     }
 }

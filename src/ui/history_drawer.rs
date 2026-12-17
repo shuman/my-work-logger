@@ -1,7 +1,7 @@
 use crate::app::WorkLoggerApp;
 use crate::model::format_hms;
 use crate::model::time_span_label;
-use crate::ui::theme::{bold, date_field, duration_field, close_icon_button, delete_icon_button, mix_color, parse_hex_color, Palette};
+use crate::ui::theme::{bold, ButtonFx, date_field, duration_field, close_icon_button, delete_icon_button, mix_color, parse_hex_color, Palette};
 use chrono::{NaiveDate, Utc};
 use eframe::egui::{self, CornerRadius, FontId, RichText, Stroke, Vec2};
 
@@ -127,7 +127,8 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                             .fill(pal.primary)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(88.0, 34.0));
+                            .min_size(Vec2::new(88.0, 34.0))
+                            .fx(8);
                             if let (true, Ok(day)) = (
                                 ui.add_enabled(mins.is_some() && date.is_ok(), add_btn).clicked(),
                                 date,
@@ -353,7 +354,8 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                                                             .color(pal.primary_text),
                                                     )
                                                     .fill(pal.primary)
-                                                    .min_size(Vec2::new(72.0, 32.0));
+                                                    .min_size(Vec2::new(72.0, 32.0))
+                                                    .fx(8);
                                                     if let (true, Some(m), Ok(day)) = (
                                                         ui.add_enabled(mins.is_some() && date.is_ok(), save_btn).clicked(),
                                                         mins,
@@ -369,7 +371,8 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                                                     if ui
                                                         .add(
                                                             egui::Button::new("Cancel")
-                                                                .min_size(Vec2::new(72.0, 32.0)),
+                                                                .min_size(Vec2::new(72.0, 32.0))
+                                                                .fx(8),
                                                         )
                                                         .clicked()
                                                     {
@@ -405,7 +408,8 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                                                     .fill(pal.bg_elevated)
                                                     .stroke(Stroke::NONE)
                                                     .corner_radius(CornerRadius::same(7))
-                                                    .min_size(Vec2::new(54.0, 30.0));
+                                                    .min_size(Vec2::new(54.0, 30.0))
+                                                    .fx(7);
                                                     if ui
                                                         .add(edit_btn)
                                                         .on_hover_text(

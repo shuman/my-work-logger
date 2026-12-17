@@ -740,7 +740,8 @@ pub struct Invoice {
 impl Invoice {
     pub fn total_hours(&self) -> f64 {
         let sum: f64 = self.lines.iter().map(|l| l.hours).sum();
-        (sum * 100.0).round() / 100.0
+        // Adding zero turns the -0.0 an empty sum gives into a plain 0
+        (sum * 100.0).round() / 100.0 + 0.0
     }
 
     pub fn total_amount(&self) -> f64 {

@@ -772,10 +772,10 @@ impl WorkLoggerApp {
         );
         let mut lines = built.lines;
         lines.extend(inv.lines.iter().filter(|l| l.session_ids.is_empty()).cloned());
-        lines.sort_by_key(|l| l.date);
         let count = lines.len();
         if let Some(inv) = self.invoices.iter_mut().find(|i| i.id == id) {
             inv.lines = lines;
+            crate::invoice::sort_lines(inv);
         }
         self.save_invoices();
         self.show_toast(format!("Rebuilt from the log: {count} rows"));

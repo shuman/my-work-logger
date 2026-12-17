@@ -1,7 +1,7 @@
 use crate::app::{CanvasFilter, SyncStatus, WorkLoggerApp};
 use crate::engine::ArrangeOp;
 use crate::model::{format_hms, ProjectCard};
-use crate::ui::theme::{bold, mix_color, overlay, paint_pencil_icon, parse_hex_color, Palette};
+use crate::ui::theme::{bold, mix_color, ButtonFx, overlay, paint_pencil_icon, parse_hex_color, Palette};
 use chrono::Utc;
 use eframe::egui::{
     self,
@@ -1146,7 +1146,8 @@ fn render_sticky_card(
                     )
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE)
-                    .min_size(Vec2::new(0.0, small_btn_h));
+                    .min_size(Vec2::new(0.0, small_btn_h))
+                    .fx(8);
                     if ui.add(cancel).on_hover_text("Esc").clicked() {
                         actions.push(CardAction::CancelEditDesc);
                     }
@@ -1160,7 +1161,8 @@ fn render_sticky_card(
                         )
                         .fill(pal.primary)
                         .stroke(Stroke::NONE)
-                        .min_size(Vec2::new(0.0, small_btn_h));
+                        .min_size(Vec2::new(0.0, small_btn_h))
+                        .fx(8);
                         if current_secs > 0 {
                             if ui
                                 .add(primary)
@@ -1179,7 +1181,8 @@ fn render_sticky_card(
                             )
                             .fill(pal.bg_elevated)
                             .stroke(Stroke::NONE)
-                            .min_size(Vec2::new(0.0, small_btn_h));
+                            .min_size(Vec2::new(0.0, small_btn_h))
+                            .fx(8);
                             if ui
                                 .add(typo)
                                 .on_hover_text("Update the memo without splitting the session")
@@ -1815,7 +1818,8 @@ fn memo_suggestions(
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE)
                         .wrap()
-                        .min_size(Vec2::new(ui.available_width(), 0.0));
+                        .min_size(Vec2::new(ui.available_width(), 0.0))
+                        .fx(8);
                         if ui.add(btn).on_hover_text("Use this memo").clicked() {
                             app.editing_desc_draft = memo;
                             ctx.data_mut(|d| d.insert_temp(Id::new(MEMO_PICKED), true));

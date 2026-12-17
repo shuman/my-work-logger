@@ -3,7 +3,7 @@ use crate::model::{
     day_start_label, format_hms, format_short_hm, DayZone, RecoveryAction, RoundingRule,
     ThemeMode, COLOR_PALETTE, COLOR_PRESETS, MAX_DAY_START_HOUR,
 };
-use crate::ui::theme::{bold, duration_field, 
+use crate::ui::theme::{bold, duration_field, ButtonFx, FxButton,
     apply_egui_theme, close_icon_button, mix_color, parse_hex_color, render_modal_scrim, Palette,
 };
 use eframe::egui::{self, Color32, CornerRadius, CursorIcon, FontId, Key, RichText, Stroke, Vec2};
@@ -77,11 +77,12 @@ pub(crate) fn segmented_option(
         },
     ))
     .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(min_w, 34.0));
+    .min_size(Vec2::new(min_w, 34.0))
+    .fx(8);
     ui.add(btn).clicked()
 }
 
-pub(crate) fn primary_btn(label: &str, pal: Palette, min_w: f32) -> egui::Button<'_> {
+pub(crate) fn primary_btn(label: &str, pal: Palette, min_w: f32) -> FxButton<'_> {
     egui::Button::new(
         RichText::new(label)
             .size(13.5)
@@ -92,9 +93,10 @@ pub(crate) fn primary_btn(label: &str, pal: Palette, min_w: f32) -> egui::Button
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(8))
     .min_size(Vec2::new(min_w, 36.0))
+    .fx(8)
 }
 
-pub(crate) fn secondary_btn(label: &str, pal: Palette, min_w: f32) -> egui::Button<'_> {
+pub(crate) fn secondary_btn(label: &str, pal: Palette, min_w: f32) -> FxButton<'_> {
     egui::Button::new(
         RichText::new(label)
             .size(13.5)
@@ -104,6 +106,7 @@ pub(crate) fn secondary_btn(label: &str, pal: Palette, min_w: f32) -> egui::Butt
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(8))
     .min_size(Vec2::new(min_w, 36.0))
+    .fx(8)
 }
 
 fn render_client_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
@@ -1099,7 +1102,8 @@ fn render_archived_notes_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal
                                                 })
                                                 .stroke(Stroke::NONE)
                                                 .corner_radius(CornerRadius::same(8))
-                                                .min_size(Vec2::new(0.0, 32.0));
+                                                .min_size(Vec2::new(0.0, 32.0))
+                                                .fx(8);
                                                 let resp = ui.add(del).on_hover_text(
                                                     "Permanently delete. This can't be undone",
                                                 );

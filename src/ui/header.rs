@@ -1,6 +1,6 @@
 use crate::app::{ActiveView, WorkLoggerApp};
 use crate::model::format_hms;
-use crate::ui::theme::{bold, mix_color, Palette};
+use crate::ui::theme::{bold, mix_color, ButtonFx, Palette};
 use chrono::Utc;
 use eframe::egui::{self, CornerRadius, FontId, RichText, Stroke, Vec2};
 
@@ -115,7 +115,8 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                             .fill(pal.bg_surface)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(99))
-                            .min_size(Vec2::new(0.0, 22.0));
+                            .min_size(Vec2::new(0.0, 22.0))
+                            .fx(99);
                             if ui.add(pause_btn).clicked() {
                                 app.pause_all_timers();
                             }
@@ -202,7 +203,8 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                     .fill(pal.primary)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(0.0, 32.0));
+                    .min_size(Vec2::new(0.0, 32.0))
+                    .fx(8);
                     let add_resp = ui.add(add_btn);
                     if on_notes {
                         if add_resp.on_hover_text("Add a sticky note (N)").clicked() {
@@ -350,7 +352,8 @@ fn tab_button(
     .fill(fill)
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(7))
-    .min_size(Vec2::new(min_width, 28.0));
+    .min_size(Vec2::new(min_width, 28.0))
+    .fx(7);
     let resp = ui.add(btn);
     if resp.hovered() && !selected {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
