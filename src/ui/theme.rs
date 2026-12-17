@@ -487,3 +487,41 @@ pub fn duration_field(ui: &mut egui::Ui, text: &mut String, width: f32, pal: Pal
     };
     mins
 }
+
+/// Text box for a day ("3 Dec", "Dec 3", "2026-12-03"), with how it was read shown
+/// beside it. `Ok(None)` when left empty (shown as `empty_hint`), `Err` when the
+/// text isn't a date.
+pub fn date_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    width: f32,
+    today: chrono::NaiveDate,
+    empty_hint: &str,
+    pal: Palette,
+) -> Result<Option<chrono::NaiveDate>, ()> {
+    ui.add_sized(
+        egui::Vec2::new(width, 32.0),
+        egui::TextEdit::singleline(text)
+            .hint_text(empty_hint)
+            .margin(egui::Vec2::new(8.0, 7.0))
+            .font(egui::FontId::proportional(13.5)),
+    )
+    .on_hover_text("A day, typed any way: 3 Dec, Dec 3, 2026-12-03, 3/12/2026");
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match crate::model::parse_date_loose(text, today) {
+        Some(d) => {
+            ui.label(
+                egui::RichText::new(format!("= {}", d.format("%a, %b %-d")))
+                    .size(12.5)
+                    .color(pal.text_secondary),
+            );
+            Ok(Some(d))
+        }
+        None => {
+            ui.label(egui::RichText::new("?").size(12.5).color(pal.danger));
+            Err(())
+        }
+    }
+}

@@ -693,6 +693,7 @@ mod tests {
             last_heartbeat: chrono::Utc::now(),
             logged_secs: 0,
             logged_desc: String::new(),
+            continued: false,
         };
         mbp.st.save_active_timers(std::slice::from_ref(&timer)).unwrap();
         mbp.sync(cloud.path());

@@ -1,6 +1,7 @@
 use crate::model::{
-    ActiveTimerState, BillableFilter, ClientRollup, DateRangePreset, ProjectCard, RecoveryAction,
-    MemoGroup, RecoveryItem, ReportRow, RoundingRule, SessionEvent, SessionRecord,
+    ActiveTimerState, BillableFilter, ClientRollup, DateRangePreset, DayRule, MemoGroup,
+    ProjectCard, RecoveryAction, RecoveryItem, ReportRow, RoundingRule, SessionEvent,
+    SessionRecord,
 };
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,6 +17,10 @@ pub struct WorkEngine {
     /// Sessions still in progress on other Macs: session_id -> device name
     pub remote_sessions: HashMap<String, String>,
     pub top_z: u32,
+    /// How days are counted (which clock, which starting hour).
+    pub day: DayRule,
+    /// Tracked sessions shorter than this aren't counted (0 = count everything).
+    pub min_session_secs: u64,
 }
 
 /// Id prefix of the sample boxes a fresh install starts with.
@@ -33,7 +38,14 @@ impl WorkEngine {
 
     pub fn apply_events(&mut self, events: Vec<SessionEvent>) {
         self.sessions.clear();
-        let mut updates: Vec<(String, String, u64, DateTime<Utc>)> = Vec::new();
+        struct Edit {
+            session_id: String,
+            description: String,
+            duration_secs: u64,
+            started_at: Option<DateTime<Utc>>,
+            updated_at: DateTime<Utc>,
+        }
+        let mut updates: Vec<Edit> = Vec::new();
         let mut deletes: Vec<(String, DateTime<Utc>)> = Vec::new();
 
         for ev in events {
@@ -51,9 +63,16 @@ impl WorkEngine {
                     session_id,
                     description,
                     duration_secs,
+                    started_at,
                     updated_at,
                 } => {
-                    updates.push((session_id, description, duration_secs, updated_at));
+                    updates.push(Edit {
+                        session_id,
+                        description,
+                        duration_secs,
+                        started_at,
+                        updated_at,
+                    });
                 }
                 SessionEvent::Deleted {
                     session_id,
@@ -65,12 +84,22 @@ impl WorkEngine {
         }
 
         // Apply updates deterministically in timestamp order (last-write-wins)
-        updates.sort_by_key(|u| u.3);
-        for (session_id, description, duration_secs, updated_at) in updates {
+        updates.sort_by_key(|u| u.updated_at);
+        for Edit {
+            session_id,
+            description,
+            duration_secs,
+            started_at,
+            updated_at,
+        } in updates
+        {
             if let Some(rec) = self.sessions.get_mut(&session_id) {
                 if updated_at >= rec.updated_at {
                     rec.description = description;
                     rec.duration_secs = duration_secs;
+                    if let Some(start) = started_at {
+                        rec.started_at = start;
+                    }
                     rec.ended_at = rec.started_at + Duration::seconds(duration_secs as i64);
                     rec.updated_at = updated_at;
                 }
@@ -452,6 +481,7 @@ impl WorkEngine {
                     last_heartbeat: now,
                     logged_secs: 0,
                     logged_desc: String::new(),
+                    continued: false,
                 },
             );
             true
@@ -513,6 +543,7 @@ impl WorkEngine {
                 last_heartbeat: now,
                 logged_secs: 0,
                 logged_desc: String::new(),
+                continued: false,
             },
         );
 
@@ -556,6 +587,7 @@ impl WorkEngine {
             device_id: device_id.to_string(),
             updated_at: now,
             deleted: false,
+            continued: timer.continued,
         })
     }
 
@@ -603,32 +635,152 @@ impl WorkEngine {
         events
     }
 
+    /// The work day a moment belongs to (see `DayRule`).
+    pub fn day_of(&self, t: DateTime<Utc>) -> NaiveDate {
+        self.day.date_of(t)
+    }
+
+    /// The work day a session counts on: the day it started. Timers are split at
+    /// the day boundary, so a session never holds time from two days.
+    pub fn session_day(&self, s: &SessionRecord) -> NaiveDate {
+        self.day_of(s.started_at)
+    }
+
     /// True when resuming this paused timer would continue a session from an
     /// earlier day; that session is closed instead, so each day's time stays on its day.
     pub fn resume_starts_new_day(&self, card_id: &str, now: DateTime<Utc>) -> bool {
         self.active_timers.get(card_id).is_some_and(|t| {
-            !t.running
-                && t.accumulated_secs > 0
-                && t.last_heartbeat.with_timezone(&Local).date_naive()
-                    != now.with_timezone(&Local).date_naive()
+            !t.running && t.accumulated_secs > 0 && self.day_of(t.started_at) != self.day_of(now)
         })
     }
 
-    /// A finished session: logged and not the open session of a timer on this Mac
-    /// (that one is shown live instead, so it's never counted twice).
-    fn is_logged(&self, s: &SessionRecord) -> bool {
-        !s.deleted && !self.active_timers.values().any(|t| t.session_id == s.id)
+    /// Splits every running session at each work-day boundary it has run past: the
+    /// part before the boundary is logged on its own day, and the timer carries on
+    /// as a new session starting exactly at the boundary. Cards in `skip` (waiting
+    /// on an interrupted-timer prompt) are left alone. `None` when no timer had
+    /// crossed a boundary; otherwise the sessions to write to the log.
+    pub fn roll_over_days(
+        &mut self,
+        device_id: &str,
+        now: DateTime<Utc>,
+        skip: &HashSet<String>,
+    ) -> Option<Vec<SessionEvent>> {
+        let ids: Vec<String> = self
+            .active_timers
+            .values()
+            .filter(|t| {
+                t.running
+                    && !skip.contains(&t.card_id)
+                    && t.resumed_at.is_some_and(|r| self.day_of(r) != self.day_of(now))
+            })
+            .map(|t| t.card_id.clone())
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        let mut events = Vec::new();
+        for id in ids {
+            events.extend(self.roll_over_timer(&id, device_id, now, now));
+        }
+        Some(events)
     }
 
+    /// Splits one running timer at the day boundaries between its current start
+    /// and `upto`. `now` stamps the logged parts.
+    fn roll_over_timer(
+        &mut self,
+        card_id: &str,
+        device_id: &str,
+        upto: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        // A timer can't sensibly run for longer than this without a prompt
+        for _ in 0..400 {
+            let Some(timer) = self.active_timers.get(card_id) else {
+                break;
+            };
+            let (true, Some(resumed)) = (timer.running, timer.resumed_at) else {
+                break;
+            };
+            let boundary = self.day.start_of(self.day_of(resumed) + Duration::days(1));
+            if upto < boundary || boundary <= resumed {
+                break;
+            }
+            let secs = timer
+                .accumulated_secs
+                .saturating_add((boundary - resumed).num_seconds().max(0) as u64);
+            if secs < self.min_session_secs && !timer.continued {
+                // Too short to stand on its own: the whole session moves to the
+                // new day, where the rest of it is being worked.
+                if let Some(t) = self.active_timers.get_mut(card_id) {
+                    t.started_at = boundary;
+                    t.resumed_at = Some(boundary);
+                    t.accumulated_secs = secs;
+                    t.logged_secs = 0;
+                }
+                continue;
+            }
+            let rec = SessionRecord {
+                id: timer.session_id.clone(),
+                card_id: timer.card_id.clone(),
+                description: self.timer_memo(timer),
+                started_at: timer.started_at,
+                ended_at: boundary.max(timer.started_at),
+                duration_secs: secs,
+                manual: false,
+                device_id: device_id.to_string(),
+                updated_at: now,
+                deleted: false,
+                continued: timer.continued,
+            };
+            self.sessions.insert(rec.id.clone(), rec.clone());
+            events.push(SessionEvent::Logged(rec));
+            if let Some(t) = self.active_timers.get_mut(card_id) {
+                t.session_id = Uuid::new_v4().to_string();
+                t.started_at = boundary;
+                t.resumed_at = Some(boundary);
+                t.accumulated_secs = 0;
+                t.logged_secs = 0;
+                t.logged_desc = String::new();
+                t.continued = true;
+            }
+        }
+        events
+    }
+
+    /// Whether a session is long enough to count. Manual entries always are.
+    pub fn counts(&self, s: &SessionRecord) -> bool {
+        s.manual || s.continued || s.duration_secs >= self.min_session_secs
+    }
+
+    /// A finished session: logged, long enough to count, and not the open session
+    /// of a timer on this Mac (that one is shown live instead, so it's never
+    /// counted twice).
+    pub fn is_logged(&self, s: &SessionRecord) -> bool {
+        !s.deleted
+            && self.counts(s)
+            && !self.active_timers.values().any(|t| t.session_id == s.id)
+    }
+
+    /// Adds time worked away from the timer, on work day `date` (today if `None`).
     pub fn add_manual_session(
         &mut self,
         card_id: &str,
         description: String,
         duration_mins: u64,
+        date: Option<NaiveDate>,
         device_id: &str,
         now: DateTime<Utc>,
     ) -> SessionEvent {
         let secs = duration_mins.max(1) * 60;
+        let today = self.day_of(now);
+        let started_at = match date {
+            // Another day: its time of day is unknown, so it sits in the middle of it
+            Some(day) if day != today => self.day.start_of(day) + Duration::hours(12),
+            // Today: ends now, but never reaches back into yesterday
+            _ => (now - Duration::seconds(secs as i64)).max(self.day.start_of(today)),
+        };
         let rec = SessionRecord {
             id: Uuid::new_v4().to_string(),
             card_id: card_id.to_string(),
@@ -637,26 +789,37 @@ impl WorkEngine {
             } else {
                 description
             },
-            started_at: now - Duration::seconds(secs as i64),
-            ended_at: now,
+            started_at,
+            ended_at: started_at + Duration::seconds(secs as i64),
             duration_secs: secs,
             manual: true,
             device_id: device_id.to_string(),
             updated_at: now,
             deleted: false,
+            continued: false,
         };
         self.sessions.insert(rec.id.clone(), rec.clone());
         SessionEvent::Logged(rec)
     }
 
+    /// Edits a logged session. `date` moves it to another work day, keeping its
+    /// time of day; `None` leaves the day alone.
     pub fn update_session(
         &mut self,
         session_id: &str,
         description: String,
         duration_secs: u64,
+        date: Option<NaiveDate>,
         now: DateTime<Utc>,
     ) -> Option<SessionEvent> {
+        let day = self.day;
         let rec = self.sessions.get_mut(session_id)?;
+        let shift_days = date
+            .map(|d| (d - day.date_of(rec.started_at)).num_days())
+            .filter(|n| *n != 0);
+        if let Some(days) = shift_days {
+            rec.started_at += Duration::days(days);
+        }
         rec.description = description.clone();
         rec.duration_secs = duration_secs.max(60);
         rec.ended_at = rec.started_at + Duration::seconds(rec.duration_secs as i64);
@@ -665,6 +828,7 @@ impl WorkEngine {
             session_id: session_id.to_string(),
             description,
             duration_secs: rec.duration_secs,
+            started_at: shift_days.map(|_| rec.started_at),
             updated_at: now,
         })
     }
@@ -723,58 +887,77 @@ impl WorkEngine {
         items
     }
 
+    /// Settles a timer that was interrupted by sleep or a crash. Returns the
+    /// sessions this logged (time that belongs to earlier days).
     pub fn resolve_recovery(
         &mut self,
         card_id: &str,
         action: RecoveryAction,
+        device_id: &str,
         now: DateTime<Utc>,
-    ) {
-        if let Some(timer) = self.active_timers.get_mut(card_id) {
-            match action {
-                RecoveryAction::KeepAll => {
-                    timer.last_heartbeat = now;
-                }
-                RecoveryAction::TrimAndContinue => {
-                    timer.accumulated_secs = timer.elapsed_at_heartbeat();
-                    timer.resumed_at = Some(now);
-                    timer.running = true;
-                    timer.last_heartbeat = now;
-                }
-                RecoveryAction::TrimAndPause => {
-                    timer.accumulated_secs = timer.elapsed_at_heartbeat();
-                    timer.resumed_at = None;
-                    timer.running = false;
+    ) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        let Some(stopped_at) = self.active_timers.get(card_id).map(|t| t.last_heartbeat) else {
+            return events;
+        };
+        match action {
+            RecoveryAction::KeepAll => {
+                // The away time counts: spread it over the days it covers
+                events.extend(self.roll_over_timer(card_id, device_id, now, now));
+                if let Some(timer) = self.active_timers.get_mut(card_id) {
                     timer.last_heartbeat = now;
                 }
             }
+            RecoveryAction::TrimAndContinue | RecoveryAction::TrimAndPause => {
+                // Work stopped at the last sign of life. The session ends there,
+                // not now, so it stays on the day it was actually worked.
+                events.extend(self.roll_over_timer(card_id, device_id, stopped_at, now));
+                if let Some(timer) = self.active_timers.get_mut(card_id) {
+                    timer.accumulated_secs = timer.elapsed_at_heartbeat();
+                    timer.resumed_at = None;
+                    timer.running = false;
+                }
+                if action == RecoveryAction::TrimAndContinue {
+                    if self.resume_starts_new_day(card_id, now) {
+                        events.extend(self.commit_active_timer(card_id, device_id, now));
+                    }
+                    self.toggle_timer(card_id, now);
+                }
+            }
+        }
+        events
+    }
+
+    /// An open session's time so far, if it belongs to work day `day`.
+    fn live_secs_on(&self, timer: &ActiveTimerState, day: NaiveDate, now: DateTime<Utc>) -> u64 {
+        if self.day_of(timer.started_at) == day {
+            timer.elapsed_secs(now)
+        } else {
+            0
         }
     }
 
     pub fn card_today_secs(&self, card_id: &str, now: DateTime<Utc>) -> u64 {
-        let today = now.with_timezone(&Local).date_naive();
+        let today = self.day_of(now);
         let logged: u64 = self
             .sessions
             .values()
-            .filter(|s| {
-                self.is_logged(s)
-                    && s.card_id == card_id
-                    && s.ended_at.with_timezone(&Local).date_naive() == today
-            })
+            .filter(|s| self.is_logged(s) && s.card_id == card_id && self.session_day(s) == today)
             .map(|s| s.duration_secs)
             .sum();
-        logged.saturating_add(self.current_session_secs(card_id, now))
+        let live = self
+            .active_timers
+            .get(card_id)
+            .map_or(0, |t| self.live_secs_on(t, today, now));
+        logged.saturating_add(live)
     }
 
     pub fn card_today_session_count(&self, card_id: &str, now: DateTime<Utc>) -> usize {
-        let today = now.with_timezone(&Local).date_naive();
+        let today = self.day_of(now);
         let logged = self
             .sessions
             .values()
-            .filter(|s| {
-                self.is_logged(s)
-                    && s.card_id == card_id
-                    && s.ended_at.with_timezone(&Local).date_naive() == today
-            })
+            .filter(|s| self.is_logged(s) && s.card_id == card_id && self.session_day(s) == today)
             .count();
         let has_current = self
             .active_timers
@@ -785,17 +968,17 @@ impl WorkEngine {
     }
 
     pub fn global_today_secs(&self, now: DateTime<Utc>) -> u64 {
-        let today = now.with_timezone(&Local).date_naive();
+        let today = self.day_of(now);
         let logged: u64 = self
             .sessions
             .values()
-            .filter(|s| self.is_logged(s) && s.ended_at.with_timezone(&Local).date_naive() == today)
+            .filter(|s| self.is_logged(s) && self.session_day(s) == today)
             .map(|s| s.duration_secs)
             .sum();
         let live: u64 = self
             .active_timers
             .values()
-            .map(|t| t.elapsed_secs(now))
+            .map(|t| self.live_secs_on(t, today, now))
             .sum();
         logged.saturating_add(live)
     }
@@ -843,9 +1026,8 @@ impl WorkEngine {
         preset: DateRangePreset,
         custom_start: NaiveDate,
         custom_end: NaiveDate,
-        now: DateTime<Utc>,
+        today: NaiveDate,
     ) -> (NaiveDate, NaiveDate) {
-        let today = now.with_timezone(&Local).date_naive();
         match preset {
             DateRangePreset::Today => (today, today),
             DateRangePreset::ThisWeek => {
@@ -890,8 +1072,8 @@ impl WorkEngine {
 
         // Include logged sessions within date range
         for s in self.sessions.values().filter(|s| self.is_logged(s)) {
-            let local_date = s.ended_at.with_timezone(&Local).date_naive();
-            if local_date < start_date || local_date > end_date {
+            let day = self.session_day(s);
+            if day < start_date || day > end_date {
                 continue;
             }
             let Some(card) = card_map.get(s.card_id.as_str()) else {
@@ -917,6 +1099,7 @@ impl WorkEngine {
                 description: s.description.clone(),
                 started_at: s.started_at,
                 ended_at: s.ended_at,
+                day,
                 raw_secs: s.duration_secs,
                 rounded_secs: rounded,
                 amount,
@@ -927,12 +1110,15 @@ impl WorkEngine {
             });
         }
 
-        // Include live active/paused sessions if Today falls inside the range
-        let today = now.with_timezone(&Local).date_naive();
-        if today >= start_date && today <= end_date {
+        // Open sessions (running or paused) count on the day they started
+        {
             for timer in self.active_timers.values() {
                 let raw = timer.elapsed_secs(now);
                 if raw == 0 && !timer.running {
+                    continue;
+                }
+                let day = self.day_of(timer.started_at);
+                if day < start_date || day > end_date {
                     continue;
                 }
                 let Some(card) = card_map.get(timer.card_id.as_str()) else {
@@ -962,6 +1148,7 @@ impl WorkEngine {
                     },
                     started_at: timer.started_at,
                     ended_at: now,
+                    day,
                     raw_secs: raw,
                     rounded_secs: rounded,
                     amount,
@@ -973,7 +1160,7 @@ impl WorkEngine {
             }
         }
 
-        rows.sort_by_key(|a| std::cmp::Reverse(a.ended_at));
+        rows.sort_by_key(|a| std::cmp::Reverse((a.day, a.started_at)));
         rows
     }
 
@@ -1019,25 +1206,21 @@ impl WorkEngine {
 
     /// Returns last 5 days (ending at `now` local date) of total tracked hours for the rhythm chart.
     pub fn daily_rhythm(&self, now: DateTime<Utc>) -> Vec<(String, f32, bool)> {
-        let today = now.with_timezone(&Local).date_naive();
+        let today = self.day_of(now);
         let mut buckets: BTreeMap<NaiveDate, u64> = BTreeMap::new();
         for offset in (0..5).rev() {
             buckets.insert(today - Duration::days(offset), 0);
         }
 
         for s in self.sessions.values().filter(|s| self.is_logged(s)) {
-            let d = s.ended_at.with_timezone(&Local).date_naive();
-            if let Some(entry) = buckets.get_mut(&d) {
+            if let Some(entry) = buckets.get_mut(&self.session_day(s)) {
                 *entry += s.duration_secs;
             }
         }
-        if let Some(entry) = buckets.get_mut(&today) {
-            let live: u64 = self
-                .active_timers
-                .values()
-                .map(|t| t.elapsed_secs(now))
-                .sum();
-            *entry += live;
+        for t in self.active_timers.values() {
+            if let Some(entry) = buckets.get_mut(&self.day_of(t.started_at)) {
+                *entry += t.elapsed_secs(now);
+            }
         }
 
         buckets
@@ -1103,16 +1286,18 @@ pub fn memo_summary(rows: &[ReportRow]) -> Vec<MemoGroup> {
             raw_secs: 0,
             rounded_secs: 0,
             amount: 0.0,
-            first: r.started_at,
-            last: r.ended_at,
+            first: r.day,
+            last: r.day,
+            latest: r.ended_at,
         });
         g.count += 1;
         g.raw_secs += r.raw_secs;
         g.rounded_secs += r.rounded_secs;
         g.amount += r.amount;
-        g.first = g.first.min(r.started_at);
-        if r.ended_at >= g.last {
-            g.last = r.ended_at;
+        g.first = g.first.min(r.day);
+        g.last = g.last.max(r.day);
+        if r.ended_at >= g.latest {
+            g.latest = r.ended_at;
             g.memo = r.description.trim().to_string();
         }
     }
@@ -1159,6 +1344,7 @@ pub enum ArrangeOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DayZone;
 
     #[test]
     fn duplicate_card_gets_unique_id_title_and_free_spot() {
@@ -1369,12 +1555,14 @@ mod tests {
             device_id: "mac-a".into(),
             updated_at: t0,
             deleted: false,
+            continued: false,
         };
         let events = vec![
             SessionEvent::Updated {
                 session_id: "sess-1".into(),
                 description: "Edited on Mac B".into(),
                 duration_secs: 1200,
+                started_at: None,
                 updated_at: t0 + Duration::seconds(30),
             },
             SessionEvent::Logged(rec),
@@ -1413,7 +1601,7 @@ mod tests {
         assert_eq!(items[0].total_if_trimmed, 600);
         assert_eq!(items[0].total_if_kept, 35 * 60);
 
-        engine.resolve_recovery(&card.id, RecoveryAction::TrimAndPause, wake);
+        engine.resolve_recovery(&card.id, RecoveryAction::TrimAndPause, "mac-a", wake);
         assert!(!engine.is_card_running(&card.id));
         assert_eq!(engine.current_session_secs(&card.id, wake), 600);
     }
@@ -1501,15 +1689,14 @@ mod tests {
 
     #[test]
     fn resuming_a_session_paused_yesterday_starts_a_new_one() {
-        let mut engine = WorkEngine::new();
-        engine.seed_starter_cards();
-        let card = engine.cards[0].id.clone();
-        let yesterday = Utc::now() - Duration::days(1);
+        let (mut engine, card) = utc_engine(0);
+        let yesterday = at(14, 10, 0);
+        let today = at(15, 10, 0);
         engine.toggle_timer(&card, yesterday);
         engine.toggle_timer(&card, yesterday + Duration::minutes(30));
-        assert!(engine.resume_starts_new_day(&card, Utc::now()));
+        assert!(engine.resume_starts_new_day(&card, today));
         assert!(!engine.resume_starts_new_day(&card, yesterday + Duration::minutes(40)));
-        let paused = engine.checkpoint_events("mac-a", Utc::now());
+        let paused = engine.checkpoint_events("mac-a", today);
         let SessionEvent::Logged(rec) = &paused[0] else { panic!() };
         // A paused session ends when it was paused, not when it's checkpointed
         assert_eq!(rec.ended_at, yesterday + Duration::minutes(30));
@@ -1524,7 +1711,7 @@ mod tests {
         let card = engine.cards[0].id.clone();
         let base = Utc::now() - Duration::days(2);
         for (i, memo) in ["Review PR", "review  pr.", "Review PR", "Fix login bug"].iter().enumerate() {
-            engine.add_manual_session(&card, memo.to_string(), 30, "mac-a", base + Duration::hours(i as i64));
+            engine.add_manual_session(&card, memo.to_string(), 30, None, "mac-a", base + Duration::hours(i as i64));
         }
         let today = Utc::now().with_timezone(&Local).date_naive();
         let rows = engine.build_report_rows(today - Duration::days(7), today, None, BillableFilter::All, RoundingRule::Exact, Utc::now());
@@ -1535,6 +1722,241 @@ mod tests {
         assert_eq!(groups[0].raw_secs, 90 * 60);
         assert_eq!(groups[1].count, 1);
         assert_eq!(engine.recent_memos(&card, 5), vec!["Fix login bug".to_string(), "Review PR".to_string()]);
+    }
+
+    // ---- Days: which day a session counts on ----
+
+    /// A moment in December 2026, UTC.
+    fn at(day: u32, hour: u32, min: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, day, hour, min, 0).unwrap()
+    }
+
+    fn dec(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+
+    /// An engine counting days in UTC (so tests don't depend on this Mac's time
+    /// zone), with one box and the given minimum session length.
+    fn utc_engine(min_session_secs: u64) -> (WorkEngine, String) {
+        let mut engine = WorkEngine::new();
+        engine.day = DayRule { zone: DayZone::Utc, start_hour: 0 };
+        engine.min_session_secs = min_session_secs;
+        engine.seed_starter_cards();
+        let card = engine.cards[0].id.clone();
+        (engine, card)
+    }
+
+    fn secs_on(engine: &WorkEngine, day: NaiveDate, now: DateTime<Utc>) -> u64 {
+        engine
+            .build_report_rows(day, day, None, BillableFilter::All, RoundingRule::Exact, now)
+            .iter()
+            .map(|r| r.raw_secs)
+            .sum()
+    }
+
+    fn logged(card: &str, id: &str, start: DateTime<Utc>, end: DateTime<Utc>, secs: u64) -> SessionEvent {
+        SessionEvent::Logged(SessionRecord {
+            id: id.into(),
+            card_id: card.into(),
+            description: "work".into(),
+            started_at: start,
+            ended_at: end,
+            duration_secs: secs,
+            manual: false,
+            device_id: "mac-a".into(),
+            updated_at: end,
+            deleted: false,
+            continued: false,
+        })
+    }
+
+    #[test]
+    fn a_session_counts_on_the_day_it_started() {
+        let (mut engine, card) = utc_engine(600);
+        // Started on the 14th, finished 20 minutes into the 15th
+        engine.apply_events(vec![logged(&card, "s1", at(14, 15, 43), at(15, 0, 20), 8 * 3600)]);
+        let now = at(16, 12, 0);
+        assert_eq!(secs_on(&engine, dec(14), now), 8 * 3600);
+        assert_eq!(secs_on(&engine, dec(15), now), 0);
+        let rows = engine.build_report_rows(dec(1), dec(15), None, BillableFilter::All, RoundingRule::Exact, now);
+        assert_eq!(rows[0].day, dec(14));
+    }
+
+    #[test]
+    fn a_timer_running_past_the_day_boundary_is_split_there() {
+        let (mut engine, card) = utc_engine(600);
+        engine.toggle_timer(&card, at(14, 15, 0));
+        let first_id = engine.active_timers[&card].session_id.clone();
+        assert!(engine.roll_over_days("mac-a", at(14, 23, 59), &HashSet::new()).is_none());
+
+        let now = at(15, 0, 4);
+        let events = engine.roll_over_days("mac-a", now, &HashSet::new()).unwrap();
+        assert_eq!(events.len(), 1);
+        let SessionEvent::Logged(rec) = &events[0] else { panic!() };
+        assert_eq!((rec.id.as_str(), rec.duration_secs), (first_id.as_str(), 9 * 3600));
+        assert_eq!(rec.ended_at, at(15, 0, 0));
+
+        // The timer carries on as a new session that began at the boundary
+        let timer = engine.active_timers[&card].clone();
+        assert!(timer.running && timer.continued);
+        assert_ne!(timer.session_id, first_id);
+        assert_eq!(timer.started_at, at(15, 0, 0));
+        assert_eq!(engine.current_session_secs(&card, now), 4 * 60);
+        assert_eq!(engine.card_today_secs(&card, now), 4 * 60);
+
+        // Its last 4 minutes count although they're under the minimum
+        engine.commit_active_timer(&card, "mac-a", now).unwrap();
+        assert_eq!(secs_on(&engine, dec(14), now), 9 * 3600);
+        assert_eq!(secs_on(&engine, dec(15), now), 4 * 60);
+    }
+
+    #[test]
+    fn a_few_minutes_before_the_boundary_move_to_the_new_day() {
+        let (mut engine, card) = utc_engine(600);
+        engine.toggle_timer(&card, at(14, 23, 55));
+        let id = engine.active_timers[&card].session_id.clone();
+        let now = at(15, 0, 30);
+        let events = engine.roll_over_days("mac-a", now, &HashSet::new()).unwrap();
+        assert!(events.is_empty());
+        let timer = &engine.active_timers[&card];
+        assert_eq!((timer.session_id.as_str(), timer.started_at), (id.as_str(), at(15, 0, 0)));
+        assert_eq!(engine.current_session_secs(&card, now), 35 * 60);
+        assert_eq!(secs_on(&engine, dec(15), now), 35 * 60);
+        assert_eq!(secs_on(&engine, dec(14), now), 0);
+    }
+
+    #[test]
+    fn a_timer_left_running_for_days_gets_a_session_per_day() {
+        let (mut engine, card) = utc_engine(600);
+        engine.toggle_timer(&card, at(10, 22, 0));
+        let now = at(13, 1, 0);
+        let events = engine.roll_over_days("mac-a", now, &HashSet::new()).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(secs_on(&engine, dec(10), now), 2 * 3600);
+        assert_eq!(secs_on(&engine, dec(11), now), 24 * 3600);
+        assert_eq!(secs_on(&engine, dec(12), now), 24 * 3600);
+        assert_eq!(secs_on(&engine, dec(13), now), 3600);
+    }
+
+    #[test]
+    fn sessions_under_the_minimum_are_left_out_but_manual_ones_count() {
+        let (mut engine, card) = utc_engine(600);
+        let t0 = at(14, 9, 0);
+        engine.toggle_timer(&card, t0);
+        engine.commit_active_timer(&card, "mac-a", t0 + Duration::seconds(61)).unwrap();
+        engine.toggle_timer(&card, at(14, 10, 0));
+        engine.commit_active_timer(&card, "mac-a", at(14, 10, 10)).unwrap();
+        let now = at(14, 12, 0);
+        // Only the 10-minute one counts
+        assert_eq!(secs_on(&engine, dec(14), now), 600);
+        assert_eq!(engine.card_today_secs(&card, now), 600);
+        assert_eq!(engine.global_today_secs(now), 600);
+        assert_eq!(engine.sessions_for_card(&card).len(), 1);
+
+        engine.add_manual_session(&card, "Call".into(), 5, None, "mac-a", now);
+        assert_eq!(secs_on(&engine, dec(14), now), 600 + 300);
+
+        // The short one was kept in the log: lowering the minimum brings it back
+        engine.min_session_secs = 0;
+        assert_eq!(secs_on(&engine, dec(14), now), 600 + 300 + 61);
+    }
+
+    #[test]
+    fn days_can_be_counted_in_utc_or_from_a_later_hour() {
+        let (mut engine, card) = utc_engine(0);
+        // 22:00 UTC on the 14th is already the 15th in Dhaka, but a UTC day says the 14th
+        engine.apply_events(vec![
+            logged(&card, "late", at(14, 22, 0), at(14, 23, 0), 3600),
+            logged(&card, "early", at(15, 4, 0), at(15, 5, 0), 3600),
+        ]);
+        let now = at(16, 12, 0);
+        assert_eq!(secs_on(&engine, dec(14), now), 3600);
+        assert_eq!(secs_on(&engine, dec(15), now), 3600);
+        // A day that starts at 06:00 keeps the small hours with the day before
+        engine.day.start_hour = 6;
+        assert_eq!(secs_on(&engine, dec(14), now), 2 * 3600);
+        assert_eq!(secs_on(&engine, dec(15), now), 0);
+        assert_eq!(engine.day.start_of(dec(15)), at(15, 6, 0));
+    }
+
+    #[test]
+    fn trimming_an_interrupted_timer_ends_it_when_work_stopped() {
+        let (mut engine, card) = utc_engine(600);
+        engine.toggle_timer(&card, at(14, 20, 0));
+        engine.touch_heartbeats(at(14, 22, 0));
+        // The Mac slept until the next morning
+        let wake = at(15, 8, 0);
+        assert_eq!(engine.detect_recovery_items(wake, 5).len(), 1);
+        let events = engine.resolve_recovery(&card, RecoveryAction::TrimAndPause, "mac-a", wake);
+        assert!(events.is_empty());
+        let SessionEvent::Logged(rec) = engine.commit_active_timer(&card, "mac-a", wake).unwrap() else {
+            panic!()
+        };
+        assert_eq!((rec.duration_secs, rec.ended_at), (2 * 3600, at(14, 22, 0)));
+        assert_eq!(secs_on(&engine, dec(14), wake), 2 * 3600);
+        assert_eq!(secs_on(&engine, dec(15), wake), 0);
+    }
+
+    #[test]
+    fn trim_and_run_the_next_day_starts_a_new_session() {
+        let (mut engine, card) = utc_engine(600);
+        engine.toggle_timer(&card, at(14, 20, 0));
+        engine.touch_heartbeats(at(14, 22, 0));
+        let wake = at(15, 8, 0);
+        let events = engine.resolve_recovery(&card, RecoveryAction::TrimAndContinue, "mac-a", wake);
+        assert_eq!(events.len(), 1);
+        let timer = &engine.active_timers[&card];
+        assert!(timer.running);
+        assert_eq!(timer.started_at, wake);
+        let later = wake + Duration::minutes(30);
+        assert_eq!(secs_on(&engine, dec(14), later), 2 * 3600);
+        assert_eq!(secs_on(&engine, dec(15), later), 30 * 60);
+    }
+
+    #[test]
+    fn keeping_the_away_time_spreads_it_over_the_days_it_covers() {
+        let (mut engine, card) = utc_engine(600);
+        engine.toggle_timer(&card, at(14, 20, 0));
+        engine.touch_heartbeats(at(14, 22, 0));
+        let wake = at(15, 2, 0);
+        let events = engine.resolve_recovery(&card, RecoveryAction::KeepAll, "mac-a", wake);
+        assert_eq!(events.len(), 1);
+        assert!(engine.is_card_running(&card));
+        assert_eq!(secs_on(&engine, dec(14), wake), 4 * 3600);
+        assert_eq!(secs_on(&engine, dec(15), wake), 2 * 3600);
+    }
+
+    #[test]
+    fn manual_entries_and_edits_can_be_put_on_another_day() {
+        let (mut engine, card) = utc_engine(600);
+        let now = at(17, 9, 0);
+        let added = engine.add_manual_session(&card, "Planning".into(), 90, Some(dec(3)), "mac-a", now);
+        let SessionEvent::Logged(rec) = &added else { panic!() };
+        assert_eq!(engine.session_day(rec), dec(3));
+        assert_eq!(secs_on(&engine, dec(3), now), 90 * 60);
+
+        // Entered shortly after the day began: it stays on today
+        let early = engine.add_manual_session(&card, "Early".into(), 120, None, "mac-a", at(17, 0, 30));
+        let SessionEvent::Logged(early_rec) = &early else { panic!() };
+        assert_eq!(engine.session_day(early_rec), dec(17));
+
+        let id = rec.id.clone();
+        let moved = engine
+            .update_session(&id, "Planning".into(), 60 * 60, Some(dec(5)), now + Duration::minutes(1))
+            .unwrap();
+        assert_eq!(secs_on(&engine, dec(3), now), 0);
+        assert_eq!(secs_on(&engine, dec(5), now), 3600);
+
+        // The same log read on another Mac gives the same days
+        let mut other = utc_engine(600).0;
+        other.cards = engine.cards.clone();
+        other.apply_events(vec![moved, added, early]);
+        assert_eq!(secs_on(&other, dec(5), now), 3600);
+        assert_eq!(secs_on(&other, dec(3), now), 0);
+
+        // Leaving the day alone doesn't write a new start time
+        let same = engine.update_session(&id, "Planning".into(), 3600, None, now + Duration::minutes(2)).unwrap();
+        assert!(matches!(same, SessionEvent::Updated { started_at: None, .. }));
     }
 
 }
@@ -1562,7 +1984,8 @@ mod half_month_tests {
             .unwrap()
             .with_timezone(&Utc);
         let today = NaiveDate::from_ymd_opt(y, m, d).unwrap();
-        WorkEngine::date_bounds(preset, today, today, now)
+        let _ = now;
+        WorkEngine::date_bounds(preset, today, today, today)
     }
 
     fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {

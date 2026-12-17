@@ -1,7 +1,8 @@
 use crate::app::WorkLoggerApp;
 use crate::model::format_hms;
-use crate::ui::theme::{bold, duration_field, close_icon_button, delete_icon_button, mix_color, parse_hex_color, Palette};
-use chrono::{Local, Utc};
+use crate::model::time_span_label;
+use crate::ui::theme::{bold, date_field, duration_field, close_icon_button, delete_icon_button, mix_color, parse_hex_color, Palette};
+use chrono::{NaiveDate, Utc};
 use eframe::egui::{self, CornerRadius, FontId, RichText, Stroke, Vec2};
 
 pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
@@ -24,12 +25,14 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
     let is_running = app.engine.is_card_running(&card.id);
     let current_secs = app.engine.current_session_secs(&card.id, now);
     let today_secs = app.engine.card_today_secs(&card.id, now);
+    let today = app.engine.day_of(now);
 
     let mut close_drawer = false;
     let mut commit_current = false;
     let mut add_manual = false;
     let mut delete_session_id: Option<String> = None;
-    let mut save_edited_session: Option<(String, String, u64)> = None;
+    let mut save_edited_session: Option<(String, String, u64, Option<NaiveDate>)> = None;
+    let mut manual_date: Option<NaiveDate> = None;
     let mut toggle_timer = false;
     let mut continue_desc: Option<String> = None;
 
@@ -103,7 +106,17 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                                 .size(13.5)
                                 .color(pal.text_secondary),
                         );
-                        let mins = duration_field(ui, &mut app.manual_dur_draft, 110.0, pal);
+                        duration_field(ui, &mut app.manual_dur_draft, 110.0, pal);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Date:       ")
+                                .size(13.5)
+                                .color(pal.text_secondary),
+                        );
+                        let mins = crate::model::parse_duration_mins(&app.manual_dur_draft);
+                        let date =
+                            date_field(ui, &mut app.manual_date_draft, 110.0, today, "Today", pal);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let add_btn = egui::Button::new(
                                 RichText::new("+ Add")
@@ -115,8 +128,12 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(88.0, 34.0));
-                            if ui.add_enabled(mins.is_some(), add_btn).clicked() {
+                            if let (true, Ok(day)) = (
+                                ui.add_enabled(mins.is_some() && date.is_ok(), add_btn).clicked(),
+                                date,
+                            ) {
                                 add_manual = true;
+                                manual_date = day;
                             }
                         });
                     });
@@ -258,16 +275,14 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                         for s in sessions {
                             let is_editing =
                                 app.editing_session_id.as_deref() == Some(s.id.as_str());
-                            let start_l = s.started_at.with_timezone(&Local);
-                            let end_l = s.ended_at.with_timezone(&Local);
+                            let day = app.engine.session_day(&s);
                             let window = if s.manual {
-                                format!("{}  •  Manual", end_l.format("%b %d"))
+                                format!("{}  •  Manual", day.format("%b %d"))
                             } else {
                                 format!(
-                                    "{}  •  {} – {}",
-                                    end_l.format("%b %d"),
-                                    start_l.format("%H:%M"),
-                                    end_l.format("%H:%M")
+                                    "{}  •  {}",
+                                    day.format("%b %d"),
+                                    time_span_label(s.started_at, s.ended_at)
                                 )
                             };
 
@@ -304,10 +319,28 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                                                     .size(13.0)
                                                     .color(pal.text_secondary),
                                             );
-                                            let mins = duration_field(
+                                            duration_field(
                                                 ui,
                                                 &mut app.editing_session_dur,
                                                 96.0,
+                                                pal,
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Date:       ")
+                                                    .size(13.0)
+                                                    .color(pal.text_secondary),
+                                            );
+                                            let mins = crate::model::parse_duration_mins(
+                                                &app.editing_session_dur,
+                                            );
+                                            let date = date_field(
+                                                ui,
+                                                &mut app.editing_session_date,
+                                                96.0,
+                                                today,
+                                                "Same day",
                                                 pal,
                                             );
                                             ui.with_layout(
@@ -321,11 +354,16 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                                                     )
                                                     .fill(pal.primary)
                                                     .min_size(Vec2::new(72.0, 32.0));
-                                                    if let (true, Some(m)) = (ui.add_enabled(mins.is_some(), save_btn).clicked(), mins) {
+                                                    if let (true, Some(m), Ok(day)) = (
+                                                        ui.add_enabled(mins.is_some() && date.is_ok(), save_btn).clicked(),
+                                                        mins,
+                                                        date,
+                                                    ) {
                                                         save_edited_session = Some((
                                                             s.id.clone(),
                                                             app.editing_session_desc.clone(),
                                                             m * 60,
+                                                            day,
                                                         ));
                                                     }
                                                     if ui
@@ -371,7 +409,7 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                                                     if ui
                                                         .add(edit_btn)
                                                         .on_hover_text(
-                                                            "Edit memo or duration",
+                                                            "Edit memo, duration or day",
                                                         )
                                                         .clicked()
                                                     {
@@ -380,6 +418,8 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                                                             s.description.clone();
                                                         app.editing_session_dur =
                                                             (s.duration_secs / 60).max(1).to_string();
+                                                        app.editing_session_date =
+                                                            day.format("%Y-%m-%d").to_string();
                                                     }
                                                     ui.add_space(4.0);
                                                     ui.label(
@@ -453,15 +493,15 @@ pub fn render_history_drawer(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
     if add_manual {
         let desc = app.manual_desc_draft.trim().to_string();
         if let Some(mins) = crate::model::parse_duration_mins(&app.manual_dur_draft) {
-            app.add_manual_session(&card_id, desc, mins);
+            app.add_manual_session(&card_id, desc, mins, manual_date);
             app.manual_desc_draft.clear();
         }
     }
     if let Some(sid) = delete_session_id {
         app.delete_session(&sid);
     }
-    if let Some((sid, desc, secs)) = save_edited_session {
-        app.update_session(&sid, desc, secs);
+    if let Some((sid, desc, secs, day)) = save_edited_session {
+        app.update_session(&sid, desc, secs, day);
         app.editing_session_id = None;
     }
 }

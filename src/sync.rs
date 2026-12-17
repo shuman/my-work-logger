@@ -12,7 +12,7 @@
 //! come from a hybrid clock that always moves past everything already seen, so a
 //! Mac whose clock runs ahead can't shadow newer edits.
 
-use crate::model::{ProjectCard, StickyNote};
+use crate::model::{Invoice, ProjectCard, StickyNote};
 use chrono::{DateTime, TimeZone, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use std::collections::HashMap;
 
 pub const KIND_CARD: &str = "card";
 pub const KIND_NOTE: &str = "note";
+pub const KIND_INVOICE: &str = "invoice";
 pub const KIND_META: &str = "meta";
 /// Meta op written once the old `workspace.json` / `notes.json` were imported.
 pub const META_LEGACY_IMPORT: &str = "legacy-import";
@@ -201,6 +202,10 @@ impl Replica {
 
     pub fn notes(&self) -> Vec<StickyNote> {
         self.materialize(KIND_NOTE)
+    }
+
+    pub fn invoices(&self) -> Vec<Invoice> {
+        self.materialize(KIND_INVOICE)
     }
 
     /// Ops that bring the replica in line with `local` (this Mac's current items):

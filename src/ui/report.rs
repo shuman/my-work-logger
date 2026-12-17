@@ -4,14 +4,14 @@ use crate::engine::{memo_summary, normalize_memo};
 use crate::export::{export_memo_summary_csv, export_report_csv};
 use crate::model::MemoGroup;
 use crate::ui::modals::segmented_option;
-use crate::model::{format_hms, format_short_hm, BillableFilter, DateRangePreset, RoundingRule};
-use crate::ui::theme::{bold, duration_field, delete_icon_button, mix_color, parse_hex_color, Palette};
-use chrono::{Datelike, Local, NaiveDate, Utc};
+use crate::model::{format_hms, format_short_hm, time_span_label, BillableFilter, DateRangePreset, RoundingRule};
+use crate::ui::theme::{bold, date_field, duration_field, delete_icon_button, mix_color, parse_hex_color, Palette};
+use chrono::{Datelike, NaiveDate, Utc};
 use eframe::egui::{self, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 
 pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
     let now = Utc::now();
-    let today_local = now.with_timezone(&Local).date_naive();
+    let today_local = app.engine.day_of(now);
     let month_end = crate::engine::last_day_of_month(today_local);
     let in_second_half = today_local.day() >= 16;
     // The second-half pill only exists from the 16th on; if the month rolled over
@@ -23,7 +23,7 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
         app.report_range,
         app.report_custom_start,
         app.report_custom_end,
-        now,
+        today_local,
     );
     let rows = app.engine.build_report_rows(
         start_date,
@@ -52,7 +52,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
     };
 
     let mut delete_session_id: Option<String> = None;
-    let mut save_edited_session: Option<(String, String, u64)> = None;
+    let mut save_edited_session: Option<(String, String, u64, Option<NaiveDate>)> = None;
+    let mut create_invoice = false;
     let mut trigger_csv_export = false;
     let mut open_manual_modal = false;
 
@@ -90,7 +91,7 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                         );
                         ui.label(
                             RichText::new(format!(
-                                "{} – {}  ·  Review sessions, client rollups and rounding, then export CSV.",
+                                "{} – {}  ·  Review sessions, client rollups and rounding, then export or invoice.",
                                 start_date.format("%b %d, %Y"),
                                 end_date.format("%b %d, %Y")
                             ))
@@ -112,6 +113,24 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                         .min_size(Vec2::new(0.0, 34.0));
                         if ui.add(csv_btn).clicked() {
                             trigger_csv_export = true;
+                        }
+
+                        let invoice_btn = egui::Button::new(
+                            RichText::new("Create invoice")
+                                .size(14.0)
+                                .family(bold())
+                                .color(pal.text_primary),
+                        )
+                        .fill(pal.bg_elevated)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(0.0, 34.0));
+                        if ui
+                            .add(invoice_btn)
+                            .on_hover_text("An invoice for this period: one row per day and task")
+                            .clicked()
+                        {
+                            create_invoice = true;
                         }
 
                         let manual_btn = egui::Button::new(
@@ -642,6 +661,7 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                     .inner_margin(egui::Margin::symmetric(14, 11))
                                     .show(ui, |ui| {
                                         if is_editing {
+                                            ui.set_width(ui.available_width());
                                             if let Some(sid) = row.session_id.as_ref() {
                                                 ui.label(
                                                     RichText::new(format!(
@@ -653,19 +673,32 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                                     .color(pal.primary),
                                                 );
                                                 ui.add_space(6.0);
-                                                ui.horizontal(|ui| {
+                                                ui.horizontal_wrapped(|ui| {
                                                     ui.add(
                                                         egui::TextEdit::singleline(
                                                             &mut app.editing_session_desc,
                                                         )
-                                                        .desired_width(420.0)
+                                                        .desired_width(380.0)
                                                         .margin(Vec2::new(10.0, 8.0))
                                                         .font(FontId::proportional(14.0)),
                                                     );
                                                     let mins = duration_field(
                                                         ui,
                                                         &mut app.editing_session_dur,
-                                                        110.0,
+                                                        96.0,
+                                                        pal,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new("on")
+                                                            .size(13.0)
+                                                            .color(pal.text_secondary),
+                                                    );
+                                                    let date = date_field(
+                                                        ui,
+                                                        &mut app.editing_session_date,
+                                                        104.0,
+                                                        today_local,
+                                                        "Same day",
                                                         pal,
                                                     );
                                                     let save = egui::Button::new(
@@ -675,11 +708,16 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                                     )
                                                     .fill(pal.primary)
                                                     .min_size(Vec2::new(76.0, 34.0));
-                                                    if let (true, Some(m)) = (ui.add_enabled(mins.is_some(), save).clicked(), mins) {
+                                                    if let (true, Some(m), Ok(day)) = (
+                                                        ui.add_enabled(mins.is_some() && date.is_ok(), save).clicked(),
+                                                        mins,
+                                                        date,
+                                                    ) {
                                                         save_edited_session = Some((
                                                             sid.clone(),
                                                             app.editing_session_desc.clone(),
                                                             m * 60,
+                                                            day,
                                                         ));
                                                     }
                                                     if ui
@@ -762,6 +800,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                                                     row.description.clone();
                                                                 app.editing_session_dur =
                                                                     (row.raw_secs / 60).max(1).to_string();
+                                                                app.editing_session_date =
+                                                                    row.day.format("%Y-%m-%d").to_string();
                                                             }
                                                         }
 
@@ -798,20 +838,12 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                                                 "Paused".to_string()
                                                             }
                                                         } else if row.manual {
-                                                            let e =
-                                                                row.ended_at.with_timezone(&Local);
-                                                            format!("{} • Manual", e.format("%b %d"))
+                                                            format!("{} • Manual", row.day.format("%b %d"))
                                                         } else {
-                                                            let s = row
-                                                                .started_at
-                                                                .with_timezone(&Local);
-                                                            let e =
-                                                                row.ended_at.with_timezone(&Local);
                                                             format!(
-                                                                "{} {}–{}",
-                                                                e.format("%b %d"),
-                                                                s.format("%H:%M"),
-                                                                e.format("%H:%M")
+                                                                "{} {}",
+                                                                row.day.format("%b %d"),
+                                                                time_span_label(row.started_at, row.ended_at)
                                                             )
                                                         };
                                                         ui.label(
@@ -842,12 +874,15 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
     if let Some(sid) = delete_session_id {
         app.delete_session(&sid);
     }
-    if let Some((sid, desc, secs)) = save_edited_session {
-        app.update_session(&sid, desc, secs);
+    if let Some((sid, desc, secs, day)) = save_edited_session {
+        app.update_session(&sid, desc, secs, day);
         app.editing_session_id = None;
     }
     if open_manual_modal {
         app.open_manual_entry_modal();
+    }
+    if create_invoice {
+        app.open_new_invoice(app.report_client_filter.clone(), Some((start_date, end_date)));
     }
     if trigger_csv_export {
         let default_name = format!(
@@ -910,7 +945,7 @@ fn range_pill(
     }
 }
 
-fn kpi_card(
+pub(crate) fn kpi_card(
     ui: &mut egui::Ui,
     title: &str,
     value: &str,
@@ -1006,11 +1041,10 @@ fn render_memo_summary(ui: &mut egui::Ui, groups: &[MemoGroup], curr: &str, pal:
                                     .color(pal.text_primary),
                             );
                             ui.add_space(12.0);
-                            let (f, l) = (g.first.with_timezone(&Local), g.last.with_timezone(&Local));
-                            let span = if f.date_naive() == l.date_naive() {
-                                l.format("%b %d").to_string()
+                            let span = if g.first == g.last {
+                                g.last.format("%b %d").to_string()
                             } else {
-                                format!("{} – {}", f.format("%b %d"), l.format("%b %d"))
+                                format!("{} – {}", g.first.format("%b %d"), g.last.format("%b %d"))
                             };
                             ui.label(RichText::new(span).size(12.5).color(pal.text_secondary));
                         });
