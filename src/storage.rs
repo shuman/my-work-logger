@@ -1,26 +1,28 @@
-//! Where data lives, and how Macs share it through a synced folder.
+//! Internal storage: where the app keeps its data on this Mac.
 //!
-//! Sync folder layout (every file has exactly one writer, so cloud drives can never
-//! produce conflicting versions or overwrite another Mac's data):
+//! The app only ever reads and writes this folder, so it works the same with the
+//! cloud drive offline, slow or closed. Sharing with other Macs is a separate step
+//! (`mirror.rs`) that copies log lines between here and a synced folder.
 //!
 //! ```text
 //! <folder>/
 //!   ops/<YYYY-MM>/<device>.jsonl       boxes & notes changes   (see `sync.rs`)
 //!   sessions/<YYYY-MM>/<device>.jsonl  time sessions
-//!   active/<device>.json               this Mac's running timers
+//!   active/<device>.json               that Mac's running timers
 //!   workspace.json, notes.json         old format: imported once, then left alone
 //! ```
 //!
-//! Logs are append-only, so changes are picked up by reading only the bytes added
-//! since last time. A line is used only once its newline has arrived, and a file
-//! that vanishes or shrinks mid-sync removes nothing: state only ever grows from ops.
+//! This Mac appends only to its own `<device>.jsonl` logs; other Macs' logs here are
+//! copies kept up to date by the mirror. Logs are append-only, so changes are picked
+//! up by reading only the bytes added since last time. A line is used only once its
+//! newline has arrived, and nothing is ever removed: state only grows from ops.
 
 use crate::model::{
     ActiveTimerState, DeviceActiveFile, LocalConfig, NotesData, ProjectCard, RoundingRule,
     SessionEvent, StickyNote, ThemeMode, WorkspaceData,
 };
 use crate::sync::{Op, Replica, KIND_CARD, KIND_META, KIND_NOTE, META_LEGACY_IMPORT};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use directories::ProjectDirs;
 use notify_debouncer_mini::{
     new_debouncer,
@@ -28,6 +30,7 @@ use notify_debouncer_mini::{
     Debouncer,
 };
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -36,8 +39,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
-const OPS_DIR: &str = "ops";
-const SESSIONS_DIR: &str = "sessions";
+pub(crate) const OPS_DIR: &str = "ops";
+pub(crate) const SESSIONS_DIR: &str = "sessions";
+pub(crate) const ACTIVE_DIR: &str = "active";
 
 pub fn local_config_dir() -> PathBuf {
     if let Some(dirs) = ProjectDirs::from("", "", "my-work-logger") {
@@ -47,6 +51,31 @@ pub fn local_config_dir() -> PathBuf {
     } else {
         PathBuf::from(".my-work-logger")
     }
+}
+
+/// Internal storage folder (fixed, on this Mac's own disk).
+pub fn internal_data_dir() -> PathBuf {
+    local_config_dir().join("data")
+}
+
+/// Versions before internal storage kept everything directly in the sync folder.
+/// Switches such a setup over: the sync folder becomes `sync_dir`, and internal
+/// storage starts empty, to be filled from it. Whatever was left in the internal
+/// folder (data from before the sync folder was chosen) is set aside, not deleted.
+/// Returns true if this happened. The sync folder itself is never changed.
+pub fn adopt_internal_storage(cfg: &mut LocalConfig, internal: &Path, set_aside: &Path) -> io::Result<bool> {
+    if cfg.sync_dir.is_some() || same_dir(&cfg.data_dir, internal) {
+        if cfg.data_dir != internal {
+            cfg.data_dir = internal.to_path_buf();
+        }
+        return Ok(false);
+    }
+    if internal.exists() {
+        fs::rename(internal, set_aside)?;
+    }
+    fs::create_dir_all(internal)?;
+    cfg.sync_dir = Some(std::mem::replace(&mut cfg.data_dir, internal.to_path_buf()));
+    Ok(true)
 }
 
 pub fn local_config_path() -> PathBuf {
@@ -125,9 +154,9 @@ pub fn load_or_create_local_config() -> LocalConfig {
     }
 
     let (device_id, device_name) = default_device_identity();
-    let default_data_dir = local_config_dir().join("data");
     let cfg = LocalConfig {
-        data_dir: default_data_dir,
+        data_dir: internal_data_dir(),
+        sync_dir: None,
         device_id,
         device_name,
         theme: ThemeMode::Dark,
@@ -181,15 +210,42 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// What a folder switch found, for the confirmation message.
 #[derive(Debug, Default)]
 pub struct RemoteTimers {
-    /// card id -> device name, for timers running there
+    /// card id -> device name, for timers running there right now (heard from
+    /// within `REMOTE_LOCK_MINS`): these boxes are read-only here
     pub cards: HashMap<String, String>,
     /// session id -> device name, for sessions still open there
     pub sessions: HashMap<String, String>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SwitchReport {
-    pub target_had_data: bool,
+/// How long a box stays locked here after the last sign of life from the Mac
+/// running its timer.
+pub const REMOTE_LOCK_MINS: i64 = 5;
+
+/// Name of the full backup inside each day's folder under `backups/`.
+pub const DAILY_BACKUP_FILE: &str = "backup.json";
+const BACKUP_FORMAT: &str = "my-work-logger-backup";
+const BACKUP_VERSION: u32 = 1;
+
+/// Everything the app knows, in one file: boxes and notes (as their change
+/// history's winning ops, deleted items included) and every time session event,
+/// from all Macs. Restoring merges it in; it can never remove or overwrite data.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BackupFile {
+    pub format: String,
+    pub version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub device_name: String,
+    pub ops: Vec<Op>,
+    pub sessions: Vec<SessionEvent>,
+}
+
+/// What a backup held, or what restoring one added.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BackupCounts {
+    /// Box and note changes.
+    pub changes: usize,
+    /// Time session events.
+    pub sessions: usize,
 }
 
 /// What a refresh brought in from other Macs.
@@ -246,7 +302,7 @@ impl StorageManager {
         fs::create_dir_all(&self.data_dir)?;
         fs::create_dir_all(self.data_dir.join(OPS_DIR))?;
         fs::create_dir_all(self.data_dir.join(SESSIONS_DIR))?;
-        fs::create_dir_all(self.data_dir.join("active"))?;
+        fs::create_dir_all(self.data_dir.join(ACTIVE_DIR))?;
         Ok(())
     }
 
@@ -275,11 +331,21 @@ impl StorageManager {
 
     /// Reads everything in the folder, then imports the old whole-file format once
     /// if no Mac has done so yet. Call at startup and after switching folders.
+    ///
+    /// Never waits for the cloud drive: files it hasn't downloaded yet are left to
+    /// the background scan, so the app opens with what's on this Mac even when the
+    /// drive is offline or its app is closed.
     pub fn load(&self) -> io::Result<()> {
         self.ensure_layout()?;
-        self.refresh();
+        let scan = scan_folder(&self.data_dir, self.read_offsets(), Downloads::Skip);
+        let waiting = scan.cloud_only > 0;
+        self.apply_scan(scan);
         let mut st = self.state();
         if st.replica.has_meta(META_LEGACY_IMPORT) {
+            return Ok(());
+        }
+        // A log still in the cloud may already hold the import; decide next launch
+        if waiting || is_cloud_only(&self.workspace_path()) || is_cloud_only(&self.notes_path()) {
             return Ok(());
         }
         let cards = read_json::<WorkspaceData>(&self.workspace_path()).map(|w| w.cards);
@@ -303,21 +369,43 @@ impl StorageManager {
         self.append_ops(&mut st, &ops)
     }
 
-    /// Picks up whatever other Macs added since the last call. Only new bytes are
-    /// read, so this is cheap to call every few seconds.
+    /// Picks up what the mirror added to other Macs' logs since the last call.
+    /// Only new bytes are read, and only from this Mac's own disk.
     pub fn refresh(&self) -> Refresh {
-        let mut st = self.state();
+        let scan = scan_folder(&self.data_dir, self.read_offsets(), Downloads::Wait);
+        self.apply_scan(scan)
+    }
+
+    /// How far each log has been read.
+    pub fn read_offsets(&self) -> HashMap<PathBuf, u64> {
+        self.state().offsets.clone()
+    }
+
+    /// Folds in what a `scan_folder` found. Only memory work, so it's safe on the UI
+    /// thread. Results for another folder, or for a log that moved on meanwhile
+    /// (this Mac appended to it), are dropped; the next scan picks them up.
+    pub fn apply_scan(&self, scan: Scan) -> Refresh {
         let mut out = Refresh::default();
-        for path in log_files(&self.data_dir.join(OPS_DIR)) {
-            for line in read_new_lines(&mut st.offsets, &path) {
-                if let Ok(op) = serde_json::from_str::<Op>(&line) {
+        if scan.dir != self.data_dir {
+            return out;
+        }
+        let mut st = self.state();
+        for chunk in scan.ops {
+            if !take_chunk(&mut st.offsets, &chunk) {
+                continue;
+            }
+            for line in &chunk.lines {
+                if let Ok(op) = serde_json::from_str::<Op>(line) {
                     out.items |= st.replica.apply(&op) && op.kind != KIND_META;
                 }
             }
         }
-        for path in log_files(&self.data_dir.join(SESSIONS_DIR)) {
-            for line in read_new_lines(&mut st.offsets, &path) {
-                if let Ok(ev) = serde_json::from_str::<SessionEvent>(&line) {
+        for chunk in scan.sessions {
+            if !take_chunk(&mut st.offsets, &chunk) {
+                continue;
+            }
+            for line in &chunk.lines {
+                if let Ok(ev) = serde_json::from_str::<SessionEvent>(line) {
                     st.sessions.push(ev);
                     out.sessions = true;
                 }
@@ -358,7 +446,18 @@ impl StorageManager {
         self.append_ops(&mut st, &ops)
     }
 
-    /// Explicitly deletes notes (the only way anything is ever removed).
+    /// Explicitly deletes boxes: used only for untouched sample boxes, so they
+    /// don't land on a board shared with another Mac.
+    pub fn delete_cards(&self, ids: &[String]) -> io::Result<()> {
+        let mut st = self.state();
+        let ops: Vec<Op> = ids
+            .iter()
+            .map(|id| st.replica.delete_op(KIND_CARD, id))
+            .collect();
+        self.append_ops(&mut st, &ops)
+    }
+
+    /// Explicitly deletes notes (items are never removed any other way).
     pub fn delete_notes(&self, ids: &[String]) -> io::Result<()> {
         let mut st = self.state();
         let ops: Vec<Op> = ids
@@ -390,11 +489,7 @@ impl StorageManager {
 
     pub fn append_session_event(&self, event: &SessionEvent) -> io::Result<()> {
         self.ensure_layout()?;
-        let ts = match event {
-            SessionEvent::Logged(rec) => rec.ended_at,
-            SessionEvent::Updated { updated_at, .. } => *updated_at,
-            SessionEvent::Deleted { updated_at, .. } => *updated_at,
-        };
+        let ts = session_event_time(event);
         let mut line = serde_json::to_string(event)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         line.push('\n');
@@ -405,8 +500,103 @@ impl StorageManager {
         Ok(())
     }
 
-    /// Keeps one local copy per day of boxes and notes, outside the sync folder,
-    /// for the last 30 days: a safety net no sync problem can reach.
+    // ---------------------------------------------------------------- backups
+
+    /// Everything known right now, as a backup.
+    pub fn backup(&self) -> BackupFile {
+        let st = self.state();
+        let mut seen = HashSet::new();
+        let sessions = st
+            .sessions
+            .iter()
+            .filter(|ev| serde_json::to_string(ev).is_ok_and(|line| seen.insert(line)))
+            .cloned()
+            .collect();
+        BackupFile {
+            format: BACKUP_FORMAT.to_string(),
+            version: BACKUP_VERSION,
+            exported_at: Utc::now(),
+            device_name: self.device_name.clone(),
+            ops: st.replica.snapshot_ops(),
+            sessions,
+        }
+    }
+
+    /// Writes a full backup to `path` (any folder: a USB stick, another drive).
+    pub fn export_backup(&self, path: &Path) -> io::Result<BackupCounts> {
+        let backup = self.backup();
+        let bytes = serde_json::to_vec_pretty(&backup)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write(path, &bytes)?;
+        Ok(BackupCounts {
+            changes: backup.ops.len(),
+            sessions: backup.sessions.len(),
+        })
+    }
+
+    /// Merges a backup file into the current data. Only what's missing is added
+    /// (to this Mac's own logs, so it also reaches the other Mac); nothing already
+    /// here is removed or replaced by older data. Restoring twice adds nothing.
+    pub fn restore_backup(&self, path: &Path) -> io::Result<BackupCounts> {
+        let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_string());
+        let raw = fs::read(path)?;
+        let backup: BackupFile = serde_json::from_slice(&raw)
+            .map_err(|_| invalid("this file isn't a My Work Logger backup"))?;
+        if backup.format != BACKUP_FORMAT {
+            return Err(invalid("this file isn't a My Work Logger backup"));
+        }
+        if backup.version > BACKUP_VERSION {
+            return Err(invalid("this backup was made by a newer version of the app"));
+        }
+
+        let mut st = self.state();
+        // Box and note changes that actually alter something here
+        let mut probe = Replica::new(&self.device_id);
+        for op in st.replica.snapshot_ops() {
+            probe.apply(&op);
+        }
+        let new_ops: Vec<Op> = backup.ops.into_iter().filter(|op| probe.apply(op)).collect();
+        self.append_ops(&mut st, &new_ops)?;
+
+        // Session events not seen before, appended once per month file
+        let mut have: HashSet<String> = st
+            .sessions
+            .iter()
+            .filter_map(|ev| serde_json::to_string(ev).ok())
+            .collect();
+        let mut by_month: Vec<(String, String)> = Vec::new();
+        let mut added = Vec::new();
+        for ev in backup.sessions {
+            let Ok(line) = serde_json::to_string(&ev) else {
+                continue;
+            };
+            if !have.insert(line.clone()) {
+                continue;
+            }
+            let month = session_event_time(&ev).format("%Y-%m").to_string();
+            match by_month.iter_mut().find(|(m, _)| *m == month) {
+                Some((_, text)) => {
+                    text.push_str(&line);
+                    text.push('\n');
+                }
+                None => by_month.push((month, line + "\n")),
+            }
+            added.push(ev);
+        }
+        for (month, text) in &by_month {
+            append_own(&mut st.offsets, &self.own_log(SESSIONS_DIR, month), text)?;
+        }
+        let counts = BackupCounts {
+            changes: new_ops.len(),
+            sessions: added.len(),
+        };
+        st.sessions.extend(added);
+        Ok(counts)
+    }
+
+    /// Keeps one full local backup per day, outside the sync folder, for the last
+    /// 30 days: a safety net no sync problem can reach. Today's is rewritten each
+    /// call, so it stays current while the app runs for days.
     pub fn backup_snapshot(&self) {
         let (cards, notes) = {
             let st = self.state();
@@ -426,6 +616,8 @@ impl StorageManager {
         if let Ok(json) = serde_json::to_vec_pretty(&NotesData { version: 1, notes }) {
             let _ = atomic_write(&today.join("notes.json"), &json);
         }
+        // The full, restorable backup, time sessions included
+        let _ = self.export_backup(&today.join(DAILY_BACKUP_FILE));
         if let Ok(entries) = fs::read_dir(&root) {
             let mut days: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             days.sort();
@@ -459,102 +651,43 @@ impl StorageManager {
 
     /// Timers open on other Macs: running ones per card, and every open session
     /// (running or paused), whose logged time is still growing there.
+    /// Skips files the cloud drive hasn't downloaded; the background scan gets those.
     pub fn load_remote_active_timers(&self) -> io::Result<RemoteTimers> {
-        let mut remote = RemoteTimers::default();
-        let Ok(entries) = fs::read_dir(self.data_dir.join("active")) else {
-            return Ok(remote);
-        };
-        let cutoff = Utc::now() - Duration::hours(2);
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some(file) = read_json::<DeviceActiveFile>(&path) {
-                if file.device_id == self.device_id || file.updated_at < cutoff {
-                    continue;
-                }
-                for t in file.timers {
-                    remote.sessions.insert(t.session_id.clone(), file.device_name.clone());
-                    if t.running {
-                        remote.cards.insert(t.card_id, file.device_name.clone());
-                    }
-                }
-            }
-        }
-        Ok(remote)
-    }
-
-    // ---------------------------------------------------------------- folders
-
-    /// Switches to another data folder (e.g. inside Google Drive or Dropbox).
-    ///
-    /// This Mac's own logs are copied into the new folder (lines it already has are
-    /// skipped), then everything there is read. Since the merge is a union, data
-    /// another Mac keeps there and this Mac's data simply add up. `drop_ids` are
-    /// items to leave behind (untouched sample boxes). The old folder isn't changed.
-    pub fn switch_data_dir(&mut self, new_dir: PathBuf, drop_ids: &HashSet<String>) -> io::Result<SwitchReport> {
-        fs::create_dir_all(&new_dir)?;
-        if same_dir(&self.data_dir, &new_dir) {
-            return Ok(SwitchReport { target_had_data: true });
-        }
-        let probe = new_dir.join(format!(".write-probe-{}.tmp", Uuid::new_v4().simple()));
-        fs::write(&probe, b"ok")?;
-        let _ = fs::remove_file(&probe);
-
-        let target_had_data = new_dir.join("workspace.json").exists()
-            || !log_files(&new_dir.join(OPS_DIR)).is_empty();
-
-        // Own box/note changes, minus sample boxes and the import marker (the new
-        // folder may hold old-format data of its own that still needs importing)
-        copy_log_lines(&self.data_dir.join(OPS_DIR), &new_dir.join(OPS_DIR), &self.device_id, |line| {
-            serde_json::from_str::<Op>(line)
-                .is_ok_and(|op| op.kind != KIND_META && !drop_ids.contains(&op.id))
-        })?;
-        copy_log_lines(&self.data_dir.join(SESSIONS_DIR), &new_dir.join(SESSIONS_DIR), &self.device_id, |_| true)?;
-        // Keep running timers visible to the other Mac right away
-        let active = self.local_active_path();
-        let new_active = new_dir.join("active").join(format!("{}.json", self.device_id));
-        if active.exists() {
-            fs::create_dir_all(new_dir.join("active"))?;
-            fs::copy(&active, &new_active)?;
-        }
-
-        self.data_dir = new_dir;
-        *self.state() = SyncState {
-            replica: Replica::new(&self.device_id),
-            sessions: Vec::new(),
-            offsets: HashMap::new(),
-        };
-        self.load()?;
-        Ok(SwitchReport { target_had_data })
-    }
-
-    pub fn start_watcher(
-        &self,
-        repaint_ctx: eframe::egui::Context,
-    ) -> Option<(Debouncer<RecommendedWatcher>, Receiver<()>)> {
-        let _ = self.ensure_layout();
-        let (tx, rx) = mpsc::channel();
-        let mut debouncer = new_debouncer(
-            std::time::Duration::from_millis(400),
-            move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, _>| {
-                if res.is_ok_and(|events| !events.is_empty()) {
-                    let _ = tx.send(());
-                    repaint_ctx.request_repaint();
-                }
-            },
-        )
-        .ok()?;
-        debouncer
-            .watcher()
-            .watch(&self.data_dir, RecursiveMode::Recursive)
-            .ok()?;
-        Some((debouncer, rx))
+        Ok(read_remote_timers(&self.data_dir, &self.device_id, Downloads::Skip))
     }
 }
 
+/// Watches the sync folder, so changes from other Macs are fetched as soon as the
+/// cloud drive delivers them. None if the folder can't be watched (e.g. missing).
+pub fn start_watcher(
+    dir: &Path,
+    repaint_ctx: eframe::egui::Context,
+) -> Option<(Debouncer<RecommendedWatcher>, Receiver<()>)> {
+    let (tx, rx) = mpsc::channel();
+    let mut debouncer = new_debouncer(
+        std::time::Duration::from_millis(400),
+        move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, _>| {
+            if res.is_ok_and(|events| !events.is_empty()) {
+                let _ = tx.send(());
+                repaint_ctx.request_repaint();
+            }
+        },
+    )
+    .ok()?;
+    debouncer.watcher().watch(dir, RecursiveMode::Recursive).ok()?;
+    Some((debouncer, rx))
+}
+
 // -------------------------------------------------------------------- helpers
+
+/// When a session event happened; decides which month's log it goes in.
+fn session_event_time(event: &SessionEvent) -> DateTime<Utc> {
+    match event {
+        SessionEvent::Logged(rec) => rec.ended_at,
+        SessionEvent::Updated { updated_at, .. } => *updated_at,
+        SessionEvent::Deleted { updated_at, .. } => *updated_at,
+    }
+}
 
 /// Reads a JSON file, or None if it's missing or not (yet) readable.
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -562,14 +695,14 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(&raw).ok()
 }
 
-fn is_hidden(path: &Path) -> bool {
+pub(crate) fn is_hidden(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.starts_with('.'))
 }
 
 /// All `<month>/<device>.jsonl` logs under `root`, sorted.
-fn log_files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn log_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let Ok(months) = fs::read_dir(root) else {
         return files;
@@ -589,39 +722,147 @@ fn log_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Complete lines appended to `path` since the last call. A trailing partial line
+/// What a background read of the sync folder found. Built by `scan_folder` without
+/// touching the app's state, applied later with `StorageManager::apply_scan`.
+pub struct Scan {
+    dir: PathBuf,
+    ops: Vec<LogChunk>,
+    sessions: Vec<LogChunk>,
+    /// Logs left unread because the cloud drive hasn't downloaded them
+    cloud_only: usize,
+}
+
+/// What to do about files whose contents are still in the cloud.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Downloads {
+    /// Read them anyway: blocks until the drive delivers. Background thread only.
+    Wait,
+    /// Leave them for later. Never blocks on the drive.
+    Skip,
+}
+
+/// True for a cloud-drive placeholder: the file is listed, but its contents aren't
+/// on this Mac. Reading one blocks until the drive downloads it, which is forever
+/// if the drive's app isn't running. Checking doesn't trigger a download.
+#[cfg(target_os = "macos")]
+pub(crate) fn is_cloud_only(path: &Path) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const SF_DATALESS: u32 = 0x4000_0000;
+    fs::metadata(path).is_ok_and(|m| m.st_flags() & SF_DATALESS != 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_cloud_only(_path: &Path) -> bool {
+    false
+}
+
+/// Complete lines read from one log, between two byte offsets.
+struct LogChunk {
+    path: PathBuf,
+    from: u64,
+    to: u64,
+    lines: Vec<String>,
+}
+
+/// Reads everything new in the sync folder. With `Downloads::Wait` this may block
+/// for a long time while the cloud drive fetches files, so call it off the UI thread.
+pub fn scan_folder(dir: &Path, offsets: HashMap<PathBuf, u64>, downloads: Downloads) -> Scan {
+    let mut cloud_only = 0;
+    let mut chunks = |root: PathBuf| -> Vec<LogChunk> {
+        let mut out = Vec::new();
+        for path in log_files(&root) {
+            if downloads == Downloads::Skip && is_cloud_only(&path) {
+                cloud_only += 1;
+                continue;
+            }
+            out.extend(read_new_lines(&path, offsets.get(&path).copied().unwrap_or(0)));
+        }
+        out
+    };
+    let ops = chunks(dir.join(OPS_DIR));
+    let sessions = chunks(dir.join(SESSIONS_DIR));
+    Scan {
+        dir: dir.to_path_buf(),
+        ops,
+        sessions,
+        cloud_only,
+    }
+}
+
+/// Marks a chunk as read, if it still starts where this log was left off.
+fn take_chunk(offsets: &mut HashMap<PathBuf, u64>, chunk: &LogChunk) -> bool {
+    let at = offsets.get(&chunk.path).copied().unwrap_or(0);
+    // A file that shrank (replaced by the cloud drive) is re-read from 0
+    if at != chunk.from && !(chunk.from == 0 && chunk.to < at) {
+        return false;
+    }
+    offsets.insert(chunk.path.clone(), chunk.to);
+    true
+}
+
+fn read_remote_timers(dir: &Path, device_id: &str, downloads: Downloads) -> RemoteTimers {
+    let mut remote = RemoteTimers::default();
+    let Ok(entries) = fs::read_dir(dir.join("active")) else {
+        return remote;
+    };
+    let now = Utc::now();
+    let cutoff = now - Duration::hours(2);
+    // A Mac with a running timer rewrites its file every minute. Once that stops
+    // arriving (Mac asleep, off, or offline), its boxes unlock here.
+    let lock_cutoff = now - Duration::minutes(REMOTE_LOCK_MINS);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if downloads == Downloads::Skip && is_cloud_only(&path) {
+            continue;
+        }
+        if let Some(file) = read_json::<DeviceActiveFile>(&path) {
+            if file.device_id == device_id || file.updated_at < cutoff {
+                continue;
+            }
+            for t in file.timers {
+                remote.sessions.insert(t.session_id.clone(), file.device_name.clone());
+                if t.running && file.updated_at >= lock_cutoff {
+                    remote.cards.insert(t.card_id, file.device_name.clone());
+                }
+            }
+        }
+    }
+    remote
+}
+
+/// Complete lines appended to `path` after byte `from`. A trailing partial line
 /// (still arriving) is left for next time. If the file shrank (replaced by the
 /// cloud drive), it's read again from the start; re-applying lines is harmless.
-fn read_new_lines(offsets: &mut HashMap<PathBuf, u64>, path: &Path) -> Vec<String> {
-    let Ok(meta) = fs::metadata(path) else {
-        return Vec::new(); // briefly missing: keep the offset, nothing is undone
-    };
-    let len = meta.len();
-    let mut from = offsets.get(path).copied().unwrap_or(0);
-    if len < from {
-        from = 0;
-    }
+fn read_new_lines(path: &Path, from: u64) -> Option<LogChunk> {
+    // Briefly missing: keep the offset, nothing is undone
+    let len = fs::metadata(path).ok()?.len();
+    let from = if len < from { 0 } else { from };
     if len == from {
-        return Vec::new();
+        return None;
     }
     let mut buf = Vec::new();
-    let read = fs::File::open(path).and_then(|mut f| {
-        f.seek(SeekFrom::Start(from))?;
-        f.read_to_end(&mut buf)
-    });
-    if read.is_err() {
-        return Vec::new();
-    }
-    let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
-        return Vec::new();
-    };
-    offsets.insert(path.to_path_buf(), from + end as u64 + 1);
-    String::from_utf8_lossy(&buf[..end])
+    fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(from))?;
+            f.read_to_end(&mut buf)
+        })
+        .ok()?;
+    let end = buf.iter().rposition(|&b| b == b'\n')?;
+    let lines = String::from_utf8_lossy(&buf[..end])
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string)
-        .collect()
+        .collect();
+    Some(LogChunk {
+        path: path.to_path_buf(),
+        from,
+        to: from + end as u64 + 1,
+        lines,
+    })
 }
 
 /// Appends `text` (whole lines) to one of this Mac's own logs, and marks it read
@@ -657,50 +898,20 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Copies this device's log lines from `src` to `dst` (same month/file layout),
-/// skipping lines `dst` already has and lines `keep` rejects. Safe to repeat.
-fn copy_log_lines(src: &Path, dst: &Path, device: &str, keep: impl Fn(&str) -> bool) -> io::Result<()> {
-    let own = format!("{device}.jsonl");
-    for from in log_files(src) {
-        if from.file_name().and_then(|n| n.to_str()) != Some(own.as_str()) {
-            continue; // other Macs' logs belong to them
-        }
-        let Some(month) = from.parent().and_then(|p| p.file_name()) else {
-            continue;
-        };
-        let to = dst.join(month).join(&own);
-        let have: HashSet<String> = fs::read_to_string(&to)
-            .unwrap_or_default()
-            .lines()
-            .map(|l| l.trim().to_string())
-            .collect();
-        let text: String = fs::read_to_string(&from)?
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !have.contains(*l) && keep(l))
-            .map(|l| format!("{l}\n"))
-            .collect();
-        if !text.is_empty() {
-            append_own(&mut HashMap::new(), &to, &text)?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::WorkEngine;
     use crate::model::SessionRecord;
     use tempfile::tempdir;
 
-    fn mac(dir: &Path, id: &str) -> StorageManager {
+    pub(crate) fn mac(dir: &Path, id: &str) -> StorageManager {
         let st = StorageManager::new(dir.to_path_buf(), id.into(), id.into());
         st.load().unwrap();
         st
     }
 
-    fn card(id: &str, title: &str) -> ProjectCard {
+    pub(crate) fn card(id: &str, title: &str) -> ProjectCard {
         ProjectCard {
             id: id.into(),
             title: title.into(),
@@ -713,11 +924,12 @@ mod tests {
             z_index: 1,
             archived: false,
             current_desc: String::new(),
+            icon: None,
             updated_at: Utc::now(),
         }
     }
 
-    fn note(id: &str, text: &str) -> StickyNote {
+    pub(crate) fn note(id: &str, text: &str) -> StickyNote {
         StickyNote {
             id: id.into(),
             text: text.into(),
@@ -733,7 +945,7 @@ mod tests {
         }
     }
 
-    fn logged(id: &str, card_id: &str, device: &str) -> SessionEvent {
+    pub(crate) fn logged(id: &str, card_id: &str, device: &str) -> SessionEvent {
         let now = Utc::now();
         SessionEvent::Logged(SessionRecord {
             id: id.into(),
@@ -749,13 +961,13 @@ mod tests {
         })
     }
 
-    fn titles(st: &StorageManager) -> Vec<String> {
+    pub(crate) fn titles(st: &StorageManager) -> Vec<String> {
         let mut t: Vec<String> = st.cards().into_iter().map(|c| c.title).collect();
         t.sort();
         t
     }
 
-    fn session_ids(st: &StorageManager) -> Vec<String> {
+    pub(crate) fn session_ids(st: &StorageManager) -> Vec<String> {
         let mut engine = WorkEngine::new();
         engine.apply_events(st.session_events());
         let mut ids: Vec<String> = engine.sessions.keys().cloned().collect();
@@ -801,6 +1013,165 @@ mod tests {
         mbp.commit_cards(&[card("a", "A renamed")]).unwrap();
         assert!(imac.refresh().items);
         assert_eq!(titles(&imac), ["A renamed"]);
+    }
+
+    #[test]
+    fn background_scan_overtaken_by_own_write_loses_nothing() {
+        let shared = tempdir().unwrap();
+        let mbp = mac(shared.path(), "mbp");
+        let imac = mac(shared.path(), "imac");
+        mbp.commit_cards(&[card("a", "A")]).unwrap();
+        imac.commit_cards(&[card("b", "B")]).unwrap();
+        // Scan starts, then imac writes to its own log before the result is applied
+        let scan = scan_folder(shared.path(), imac.read_offsets(), Downloads::Wait);
+        imac.commit_cards(&[card("b", "B renamed")]).unwrap();
+        imac.apply_scan(scan);
+        imac.refresh();
+        let mut t = titles(&imac);
+        t.sort();
+        assert_eq!(t, ["A", "B renamed"]);
+        // A scan of a folder this Mac has since left is ignored
+        let other = tempdir().unwrap();
+        let stale = scan_folder(other.path(), HashMap::new(), Downloads::Wait);
+        assert!(!imac.apply_scan(stale).any());
+    }
+
+    #[test]
+    fn backup_restores_everything_and_restoring_twice_adds_nothing() {
+        let shared = tempdir().unwrap();
+        let mbp = mac(shared.path(), "mbp");
+        let imac = mac(shared.path(), "imac");
+        mbp.commit_cards(&[card("a", "A"), card("b", "B")]).unwrap();
+        mbp.commit_notes(&[note("n1", "call back"), note("n2", "gone")]).unwrap();
+        mbp.delete_notes(&["n2".to_string()]).unwrap();
+        mbp.append_session_event(&logged("s1", "a", "mbp")).unwrap();
+        imac.refresh();
+        imac.append_session_event(&logged("s2", "b", "imac")).unwrap();
+        mbp.refresh();
+
+        let out = tempdir().unwrap();
+        let file = out.path().join("backup.json");
+        let counts = mbp.export_backup(&file).unwrap();
+        assert_eq!(counts.sessions, 2, "sessions from both Macs are in the backup");
+
+        // A brand-new Mac with an empty folder gets everything back
+        let fresh_dir = tempdir().unwrap();
+        let fresh = mac(fresh_dir.path(), "new-mac");
+        let restored = fresh.restore_backup(&file).unwrap();
+        assert_eq!(restored.sessions, 2);
+        let mut t = titles(&fresh);
+        t.sort();
+        assert_eq!(t, ["A", "B"]);
+        assert_eq!(fresh.notes().len(), 1, "the deleted note stays deleted");
+        let mut ids = session_ids(&fresh);
+        ids.sort();
+        assert_eq!(ids, ["s1", "s2"]);
+
+        // It is on disk, not just in memory
+        let reopened = mac(fresh_dir.path(), "new-mac");
+        assert_eq!(session_ids(&reopened).len(), 2);
+        assert_eq!(titles(&reopened).len(), 2);
+
+        // Restoring again, or into the Mac it came from, adds nothing
+        assert_eq!(fresh.restore_backup(&file).unwrap(), BackupCounts::default());
+        assert_eq!(mbp.restore_backup(&file).unwrap(), BackupCounts::default());
+    }
+
+    #[test]
+    fn restore_never_replaces_newer_data_and_rejects_other_files() {
+        let dir = tempdir().unwrap();
+        let mbp = mac(dir.path(), "mbp");
+        mbp.commit_cards(&[card("a", "Old name")]).unwrap();
+        let out = tempdir().unwrap();
+        let file = out.path().join("backup.json");
+        mbp.export_backup(&file).unwrap();
+
+        mbp.commit_cards(&[card("a", "New name"), card("c", "Made later")]).unwrap();
+        mbp.append_session_event(&logged("s9", "c", "mbp")).unwrap();
+        mbp.restore_backup(&file).unwrap();
+        let mut t = titles(&mbp);
+        t.sort();
+        assert_eq!(t, ["Made later", "New name"]);
+        assert_eq!(session_ids(&mbp), ["s9"]);
+
+        let junk = out.path().join("junk.json");
+        fs::write(&junk, b"{\"hello\": 1}").unwrap();
+        assert!(mbp.restore_backup(&junk).is_err());
+        fs::write(&junk, b"not json").unwrap();
+        assert!(mbp.restore_backup(&junk).is_err());
+        assert_eq!(titles(&mbp).len(), 2, "a bad file changes nothing");
+    }
+
+    #[test]
+    fn moving_to_internal_storage_keeps_the_sync_folder_and_sets_old_data_aside() {
+        let home = tempdir().unwrap();
+        let cloud = tempdir().unwrap();
+        let internal = home.path().join("data");
+        let aside = home.path().join("data-before");
+        fs::create_dir_all(&internal).unwrap();
+        fs::write(internal.join("workspace.json"), b"old").unwrap();
+        let mut cfg: LocalConfig = toml::from_str(&format!(
+            "data_dir = '{}'\ndevice_id = 'mbp'\ndevice_name = 'mbp'",
+            cloud.path().display()
+        ))
+        .unwrap();
+
+        assert!(adopt_internal_storage(&mut cfg, &internal, &aside).unwrap());
+        assert_eq!(cfg.sync_dir.as_deref(), Some(cloud.path()));
+        assert_eq!(cfg.data_dir, internal);
+        assert_eq!(fs::read(aside.join("workspace.json")).unwrap(), b"old");
+        assert!(fs::read_dir(&internal).unwrap().next().is_none(), "starts empty");
+        // The setting survives a save and a restart, and it only happens once
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        let mut again: LocalConfig = toml::from_str(&saved).unwrap();
+        assert!(!adopt_internal_storage(&mut again, &internal, &aside).unwrap());
+        assert_eq!(again.sync_dir.as_deref(), Some(cloud.path()));
+
+        // A Mac that never used a sync folder is left alone
+        let mut local: LocalConfig = toml::from_str(&format!(
+            "data_dir = '{}'\ndevice_id = 'mbp'\ndevice_name = 'mbp'",
+            internal.display()
+        ))
+        .unwrap();
+        assert!(!adopt_internal_storage(&mut local, &internal, &aside).unwrap());
+        assert!(local.sync_dir.is_none());
+    }
+
+    #[test]
+    fn a_box_running_elsewhere_is_locked_until_that_mac_goes_quiet() {
+        let dir = tempdir().unwrap();
+        let mbp = mac(dir.path(), "mbp");
+        let write = |age_mins: i64| {
+            let now = Utc::now();
+            let file = DeviceActiveFile {
+                device_id: "imac".into(),
+                device_name: "iMac".into(),
+                updated_at: now - Duration::minutes(age_mins),
+                timers: vec![ActiveTimerState {
+                    card_id: "a".into(),
+                    session_id: "s1".into(),
+                    description: String::new(),
+                    accumulated_secs: 0,
+                    running: true,
+                    started_at: now,
+                    resumed_at: Some(now),
+                    last_heartbeat: now,
+                    logged_secs: 0,
+                    logged_desc: String::new(),
+                }],
+            };
+            let path = dir.path().join(ACTIVE_DIR).join("imac.json");
+            fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+        };
+        write(1);
+        let remote = mbp.load_remote_active_timers().unwrap();
+        assert_eq!(remote.cards.get("a").map(String::as_str), Some("iMac"));
+        // No update for over five minutes: unlocked, though the session still
+        // shows as open on the iMac
+        write(REMOTE_LOCK_MINS + 1);
+        let remote = mbp.load_remote_active_timers().unwrap();
+        assert!(remote.cards.is_empty());
+        assert_eq!(remote.sessions.get("s1").map(String::as_str), Some("iMac"));
     }
 
     #[test]
@@ -873,52 +1244,6 @@ mod tests {
         assert_eq!(again.cards().len(), 2);
         let lines = fs::read_to_string(shared.path().join(OPS_DIR).join(&month).join("mbp.jsonl")).unwrap();
         assert_eq!(lines.lines().count(), 4); // 2 cards + 1 note + marker
-    }
-
-    #[test]
-    fn joining_a_folder_adds_up_both_macs_and_drops_sample_boxes() {
-        let shared = tempdir().unwrap();
-        let local = tempdir().unwrap();
-        let mbp = mac(shared.path(), "mbp");
-        mbp.commit_cards(&[card("a", "MBP box")]).unwrap();
-        mbp.append_session_event(&logged("s1", "a", "mbp")).unwrap();
-
-        let mut imac = mac(local.path(), "imac");
-        imac.commit_cards(&[card("starter-x", "Sample"), card("b", "iMac box")]).unwrap();
-        imac.commit_notes(&[note("n", "iMac note")]).unwrap();
-        imac.append_session_event(&logged("s2", "b", "imac")).unwrap();
-
-        let drop: HashSet<String> = ["starter-x".to_string()].into();
-        let report = imac.switch_data_dir(shared.path().into(), &drop).unwrap();
-        assert!(report.target_had_data);
-        assert_eq!(titles(&imac), ["MBP box", "iMac box"]);
-        assert_eq!(imac.notes().len(), 1);
-        assert_eq!(session_ids(&imac), ["s1", "s2"]);
-        mbp.refresh();
-        assert_eq!(titles(&mbp), ["MBP box", "iMac box"]);
-        assert_eq!(session_ids(&mbp), ["s1", "s2"]);
-        // Switching back and forth adds nothing twice
-        imac.switch_data_dir(local.path().into(), &HashSet::new()).unwrap();
-        imac.switch_data_dir(shared.path().into(), &HashSet::new()).unwrap();
-        let month = Utc::now().format("%Y-%m").to_string();
-        let log = fs::read_to_string(shared.path().join(SESSIONS_DIR).join(&month).join("imac.jsonl")).unwrap();
-        assert_eq!(log.lines().count(), 1);
-    }
-
-    #[test]
-    fn moving_to_an_empty_folder_takes_everything_and_keeps_the_old_one() {
-        let old = tempdir().unwrap();
-        let new = tempdir().unwrap();
-        let mut st = mac(old.path(), "mbp");
-        st.commit_cards(&[card("a", "Alpha")]).unwrap();
-        st.commit_notes(&[note("n", "remember")]).unwrap();
-        st.append_session_event(&logged("s1", "a", "mbp")).unwrap();
-        let report = st.switch_data_dir(new.path().into(), &HashSet::new()).unwrap();
-        assert!(!report.target_had_data);
-        assert_eq!(titles(&st), ["Alpha"]);
-        assert_eq!(st.notes()[0].text, "remember");
-        assert_eq!(session_ids(&st), ["s1"]);
-        assert!(!log_files(&old.path().join(OPS_DIR)).is_empty());
     }
 
     #[test]

@@ -128,6 +128,31 @@ impl Replica {
         ts
     }
 
+    /// The whole state as ops: applying them to an empty replica (in any order)
+    /// rebuilds exactly this state, deleted items and import markers included.
+    /// Each field keeps the time and device of the change that set it.
+    pub fn snapshot_ops(&self) -> Vec<Op> {
+        let mut ops: Vec<Op> = Vec::new();
+        for ((kind, id), fields) in &self.items {
+            let mut by_change: HashMap<(i64, &str), Map<String, Value>> = HashMap::new();
+            for (key, f) in fields {
+                by_change
+                    .entry((f.ts, f.dev.as_str()))
+                    .or_default()
+                    .insert(key.clone(), f.value.clone());
+            }
+            ops.extend(by_change.into_iter().map(|((ts, dev), set)| Op {
+                kind: kind.clone(),
+                id: id.clone(),
+                ts,
+                dev: dev.to_string(),
+                set,
+            }));
+        }
+        ops.sort_by(|a, b| (a.ts, &a.kind, &a.id, &a.dev).cmp(&(b.ts, &b.kind, &b.id, &b.dev)));
+        ops
+    }
+
     pub fn has_meta(&self, id: &str) -> bool {
         self.items
             .contains_key(&(KIND_META.to_string(), id.to_string()))
@@ -320,6 +345,7 @@ mod tests {
             z_index: 1,
             archived: false,
             current_desc: String::new(),
+            icon: None,
             updated_at: Utc::now(),
         }
     }
@@ -450,6 +476,29 @@ mod tests {
         // A value off in the last digit (as some parsers produce) is the same value
         assert!(same_value(&serde_json::json!(-238.36196899414065), &serde_json::json!(-238.36196899414062)));
         assert!(!same_value(&serde_json::json!(10.0), &serde_json::json!(10.5)));
+    }
+
+    #[test]
+    fn snapshot_ops_rebuild_the_same_state_in_any_order() {
+        let mut a = Replica::new("mbp");
+        let mut b = Replica::new("imac");
+        let mut log = a.diff(KIND_CARD, &[card("1", "One", 0.0), card("2", "Two", 5.0)], |c| c.id.as_str());
+        apply_all(&mut a, &log);
+        apply_all(&mut b, &log);
+        let edit = b.diff(KIND_CARD, &[card("1", "One renamed", 0.0)], |c| c.id.as_str());
+        apply_all(&mut b, &edit);
+        apply_all(&mut a, &edit);
+        log.push(a.delete_op(KIND_CARD, "2"));
+        apply_all(&mut a, &log);
+
+        let mut snap = a.snapshot_ops();
+        let mut fresh = Replica::new("new-mac");
+        snap.reverse();
+        apply_all(&mut fresh, &snap);
+        assert!(same_items(&fresh.cards(), &a.cards()));
+        assert_eq!(fresh.cards().len(), 1, "the deleted box stays deleted");
+        // Restoring into the replica it came from changes nothing
+        assert!(!snap.iter().any(|op| a.apply(op)));
     }
 
     #[test]

@@ -30,7 +30,8 @@ A fast, lightweight, open-source visual time tracker written in **100% Pure Rust
 - **Effortless Start/Stop:** The entire middle zone of each card is a large, tactile Start/Stop button. Run multiple client timers independently.
 - **Task Switching = Auto Session Split:** Click any card's description, write your next task, and press `Cmd+Enter` (**New session**)—your current session logs automatically and a new one begins at `00:00:00`. Need to fix a spelling mistake? Click **Fix typo** without splitting.
 - **Lightweight & Fast:** Single native Rust binary, zero Electron/webview bloat, **0% CPU when paused**, reactive **1 FPS** redraws while timers tick, and silky-smooth panning/zooming via `Cmd+Tab`.
-- **Cloud-Sync-Safe (Dropbox / Google Drive):** Store your data in any custom folder (configured locally outside this repo). Uses atomic `workspace.json` + append-only **per-device monthly `.jsonl` logs** + live file watching so multiple computers merge cleanly with **zero SQLite corruption**.
+- **Local-First, Cloud-Sync-Safe (Dropbox / Google Drive / iCloud Drive):** Your data lives on your Mac and the app works the same offline. To share it between computers, pick any synced folder: each Mac publishes its own append-only **per-device monthly `.jsonl` logs** there and picks up the others', so multiple computers merge cleanly with no conflicts and **zero SQLite corruption**.
+- **Backups You Can Restore:** A full backup (boxes, notes, every time entry) is kept automatically each day for 30 days, and **Export Backup / Restore** in Settings saves or merges one file by hand. Restoring only adds what's missing; it never removes or overwrites.
 - **Crash & Sleep Resilient:** Running sessions are written to the permanent session log every 5 minutes and whenever you pause or quit, plus a 60-second heartbeat. After a crash, shutdown or sleep, at most a few minutes are missing, and reopening lets you **Keep**, **Trim & Run**, or **Trim & Pause** the away gap. A session paused on one day and resumed on another is split, so each day's time stays on its day.
 - **Memos for invoicing:** Each session carries a memo (what you worked on). While typing a memo, the box's recent memos are offered so the same task keeps the same wording.
 - **Accurate Billing Reports:** Filter by date range, client group, or billable/learning status; roll up multiple boards under one client; apply **Exact / 15 min / 30 min** rounding; edit sessions inline or add manual entries (durations like `90`, `2h`, `120m`, `1h 30m`, `1:30`; a bare number is minutes); and export clean **CSV** files.
@@ -58,17 +59,28 @@ This compiles an optimized release binary, generates a Retina `.icns` app icon, 
 
 ---
 
-## Multi-Computer Sync (Dropbox / Google Drive)
+## Multi-Computer Sync (Dropbox / Google Drive / iCloud Drive)
 
 1. Open **Settings** inside the app and click **Choose Folder…**.
 2. Pick a folder inside your Dropbox, Google Drive, or iCloud Drive (e.g. `~/Dropbox/my-work-logger`).
-3. Your chosen path and machine label are saved **only** in your local OS config (`~/Library/Application Support/my-work-logger/config.toml`)—nothing personal is ever stored inside this repository.
+3. Do the same on the other Mac, picking the same folder.
+
+Your chosen path and machine label are saved **only** in your local OS config (`~/Library/Application Support/my-work-logger/config.toml`)—nothing personal is ever stored inside this repository.
+
+The indicator at the top right of the canvas shows the sync state (synced, syncing, waiting, problem). **Click it to sync right now**; otherwise changes are published and fetched every few seconds. How quickly they reach the other Mac after that is up to your cloud drive.
 
 ### How sync works
-Every file in the sync folder has **exactly one writer**: each Mac only ever appends to files named after itself. Cloud drives (Google Drive, Dropbox, iCloud) therefore can't create conflicting copies or overwrite another Mac's data.
+The app itself only ever reads and writes its **internal storage** (`~/Library/Application Support/my-work-logger/data/`), so it keeps working, and never freezes, when the cloud drive is offline, slow, or its app is closed. The sync folder is a mailbox that a background step fills and empties:
 
 ```text
-<your-sync-folder>/
+this Mac's logs:    internal storage  ->  sync folder      (publish)
+other Macs' logs:   sync folder       ->  internal storage (fetch)
+```
+
+Every file in the sync folder has **exactly one writer**: each Mac only ever appends to files named after itself. Cloud drives therefore can't create conflicting copies or overwrite another Mac's data.
+
+```text
+<your-sync-folder>/                  (internal storage has the same layout)
 ├── ops/2026-12/
 │   ├── macbook-pro-a1b2c3.jsonl     # Box & note changes made on Mac A (append-only)
 │   └── imac-d4e5f6.jsonl            # ...and on Mac B
@@ -82,14 +94,22 @@ Every file in the sync folder has **exactly one writer**: each Mac only ever app
 
 - Each change is one line: *"set these fields of this box/note, at this time"*. Every Mac folds all lines from all Macs together; for each field the latest change wins. That result doesn't depend on order, delays or duplicates, so all Macs converge to the same state, and two different edits to the same box (one Mac moves it, the other renames it) both survive.
 - Timestamps come from a hybrid clock that always moves past everything already seen, so a Mac whose clock runs ahead can't shadow newer edits.
-- Deleting a note is an explicit "deleted" line. Nothing is ever removed because a file is missing, half-downloaded or replaced mid-sync; such files simply contribute nothing new until they're complete.
-- Changes are picked up from file events plus a light check every few seconds that only reads newly appended bytes.
-- One local backup of boxes and notes per day (last 30 days) is kept in `~/Library/Application Support/my-work-logger/backups/`, outside the sync folder.
+- Files are compared **line by line**: a sync pass appends the lines the other side is missing and never removes or rewrites anything. A file the cloud drive truncated, replaced or delivered late only delays data; it can't lose any, and this Mac republishes whatever went missing.
+- Deleting a note is an explicit "deleted" line. Nothing is ever removed because a file is missing, half-downloaded or replaced mid-sync.
+- Publishing and fetching run on separate background threads, so a download that is stuck never holds back this Mac's own changes.
+
+### One timer per box across Macs
+While a box's timer runs on one Mac, that box is **locked (read-only)** on the others and shows "Locked · running on <Mac>". The running Mac sends a sign of life every minute; if none arrives for 5 minutes (Mac asleep, off, or offline) the box unlocks. Because the lock travels through the cloud drive it arrives with the drive's delay: if both Macs start the same box in that window, both sessions are simply kept.
+
+### Backups
+- A full backup is written to `~/Library/Application Support/my-work-logger/backups/<date>/backup.json` at launch and every 30 minutes, keeping the last 30 days. It is outside the sync folder, so no sync problem can reach it.
+- **Settings → Export Backup…** saves the same file anywhere you like; **Restore…** merges a backup into your data (a safety copy of the current state is saved first).
 
 ### Changing or joining a sync folder
-- **Moving to an empty folder:** this Mac's logs are copied there; the old folder is left untouched as a backup.
-- **Joining a folder another Mac already uses:** this Mac's logs are added to what's there, so both Macs' data simply adds up. Untouched sample boxes are left out.
+- **Choosing a folder** adds this Mac's logs to whatever is already there, and brings in what other Macs keep there, so everyone's data simply adds up. Untouched sample boxes are removed first.
+- **Stop Syncing** leaves everything in internal storage and in the folder.
 - Each Mac has its own device id. If settings are copied to a new Mac (e.g. by Migration Assistant), it gets a fresh id automatically.
+- Versions that kept the data inside the sync folder are moved to internal storage automatically on first launch; the folder itself is left exactly as it is.
 
 ---
 

@@ -6,11 +6,19 @@ use crate::model::MemoGroup;
 use crate::ui::modals::segmented_option;
 use crate::model::{format_hms, format_short_hm, BillableFilter, DateRangePreset, RoundingRule};
 use crate::ui::theme::{bold, duration_field, delete_icon_button, mix_color, parse_hex_color, Palette};
-use chrono::{Local, NaiveDate, Utc};
+use chrono::{Datelike, Local, NaiveDate, Utc};
 use eframe::egui::{self, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Vec2};
 
 pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
     let now = Utc::now();
+    let today_local = now.with_timezone(&Local).date_naive();
+    let month_end = crate::engine::last_day_of_month(today_local);
+    let in_second_half = today_local.day() >= 16;
+    // The second-half pill only exists from the 16th on; if the month rolled over
+    // while it was selected, fall back to the first half.
+    if app.report_range == DateRangePreset::SecondHalf && !in_second_half {
+        app.report_range = DateRangePreset::FirstHalf;
+    }
     let (start_date, end_date) = WorkEngine::date_bounds(
         app.report_range,
         app.report_custom_start,
@@ -52,14 +60,21 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
         .frame(
             egui::Frame::new()
                 .fill(pal.bg_canvas)
-                .inner_margin(egui::Margin::symmetric(28, 22)),
+                .inner_margin(egui::Margin::ZERO),
         )
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let full_w = ui.available_width();
+            // The scroll area spans the whole panel so the overlay scrollbar sits on
+            // the window edge; page padding lives inside the scrolled content.
+            const PAD_X: f32 = 28.0;
+            const PAD_Y: f32 = 22.0;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                let full_w = (ui.available_width() - PAD_X * 2.0).max(0.0);
                 let content_w = full_w.min(1180.0);
+                ui.add_space(PAD_Y);
                 ui.horizontal_top(|ui| {
-                ui.add_space(((full_w - content_w) * 0.5).max(0.0));
+                ui.add_space(PAD_X + ((full_w - content_w) * 0.5).max(0.0));
                 ui.vertical(|ui| {
                 ui.set_width(content_w);
 
@@ -155,6 +170,26 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                 pal,
                                 || app.report_range = DateRangePreset::ThisMonth,
                             );
+                            range_pill(
+                                ui,
+                                &format!("{} 1–15", today_local.format("%b")),
+                                app.report_range == DateRangePreset::FirstHalf,
+                                pal,
+                                || app.report_range = DateRangePreset::FirstHalf,
+                            );
+                            if in_second_half {
+                                range_pill(
+                                    ui,
+                                    &format!(
+                                        "{} 16–{}",
+                                        today_local.format("%b"),
+                                        month_end.day()
+                                    ),
+                                    app.report_range == DateRangePreset::SecondHalf,
+                                    pal,
+                                    || app.report_range = DateRangePreset::SecondHalf,
+                                );
+                            }
                             range_pill(
                                 ui,
                                 "Custom",
@@ -800,6 +835,7 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                 ui.add_space(24.0);
                 });
                 });
+                ui.add_space(PAD_Y);
             });
         });
 

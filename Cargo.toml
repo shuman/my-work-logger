@@ -18,6 +18,10 @@ directories = "6"
 rfd = "0.15"
 notify-debouncer-mini = "0.5"
 csv = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "gif", "webp", "bmp"] }
+base64 = "0.21"
+# SVG box icons; text and embedded-raster support left out to keep the binary small
+resvg = { version = "0.45", default-features = false }
 hostname = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]

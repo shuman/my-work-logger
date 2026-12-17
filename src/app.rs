@@ -4,7 +4,8 @@ use crate::model::{
     format_hms, BillableFilter, DateRangePreset, LocalConfig, RecoveryAction, RecoveryItem,
     RoundingRule,
 };
-use crate::storage::{load_or_create_local_config, save_local_config, StorageManager};
+use crate::mirror::{Mirror, Outcome};
+use crate::storage::{load_or_create_local_config, save_local_config, Downloads, StorageManager};
 use crate::ui::canvas::{
     clamp_zoom, render_canvas_view, CARD_WORLD_HEIGHT_NORMAL, CARD_WORLD_WIDTH,
 };
@@ -14,6 +15,8 @@ use crate::ui::modals::render_modals;
 use crate::ui::notes_board::render_notes_view;
 use crate::ui::report::render_report_view;
 
+/// How often today's local backup is refreshed while the app stays open.
+const BACKUP_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How often open sessions' time is written to the permanent session log.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(5 * 60);
 use crate::ui::theme::{apply_egui_theme, install_fonts, Palette};
@@ -21,7 +24,7 @@ use chrono::{DateTime, Local, NaiveDate, Utc};
 use eframe::egui::{self, CornerRadius, Id, Pos2, Rect, RichText, Stroke, Vec2};
 use notify_debouncer_mini::{notify::RecommendedWatcher, Debouncer};
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +42,99 @@ pub enum CanvasFilter {
     NonBillable,
 }
 
+/// How often the sync folder is checked when nothing announces a change. Cloud
+/// drives don't always raise file events.
+const SYNC_EVERY: Duration = Duration::from_secs(4);
+/// How long a sync pass may take before the folder counts as not responding.
+const SYNC_SLOW_AFTER: Duration = Duration::from_secs(10);
+
+/// Runs one half of the mirror (publishing or fetching) on its own thread, so a
+/// cloud drive that is slow, offline or closed can never freeze the window.
+struct MirrorWorker {
+    requests: Sender<PathBuf>,
+    results: Receiver<Outcome>,
+    /// A pass was sent and hasn't come back yet
+    busy: bool,
+    sent_at: Instant,
+    /// How the last finished pass went
+    last_error: Option<String>,
+    last_done: Option<DateTime<Local>>,
+}
+
+impl MirrorWorker {
+    fn start(
+        name: &str,
+        mut mirror: Mirror,
+        ctx: egui::Context,
+        pass: fn(&mut Mirror, &std::path::Path, Downloads) -> Outcome,
+    ) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<PathBuf>();
+        let (res_tx, res_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                for folder in req_rx {
+                    let outcome = pass(&mut mirror, &folder, Downloads::Wait);
+                    if res_tx.send(outcome).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            })
+            .expect("spawn sync thread");
+        Self {
+            requests: req_tx,
+            results: res_rx,
+            busy: false,
+            sent_at: Instant::now(),
+            last_error: None,
+            last_done: None,
+        }
+    }
+
+    /// Starts a pass unless one is still running.
+    fn send(&mut self, folder: &std::path::Path) {
+        if !self.busy && self.requests.send(folder.to_path_buf()).is_ok() {
+            self.busy = true;
+            self.sent_at = Instant::now();
+        }
+    }
+
+    fn finished(&mut self, outcome: &Outcome) {
+        self.busy = false;
+        self.last_error = outcome.error.clone();
+        self.last_done = Some(Local::now());
+    }
+
+    fn slow(&self) -> bool {
+        self.busy && self.sent_at.elapsed() >= SYNC_SLOW_AFTER
+    }
+}
+
+/// What the header shows about syncing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyncStatus {
+    /// No sync folder chosen: data stays on this Mac.
+    Off,
+    /// First pass after launch (or after choosing a folder) still running.
+    Syncing,
+    /// Everything went both ways; when that last happened.
+    Synced(DateTime<Local>),
+    /// The folder isn't answering: cloud drive offline, slow, or its app closed.
+    NotResponding,
+    Problem(String),
+}
+
 pub struct WorkLoggerApp {
     pub config: LocalConfig,
     pub storage: StorageManager,
     pub engine: WorkEngine,
     _watcher: Option<Debouncer<RecommendedWatcher>>,
     sync_rx: Option<Receiver<()>>,
+    publisher: MirrorWorker,
+    fetcher: MirrorWorker,
+    /// The user clicked "sync now" and hasn't been told how it went yet
+    sync_asked: bool,
 
     pub active_view: ActiveView,
     pub canvas_filter: CanvasFilter,
@@ -88,10 +178,14 @@ pub struct WorkLoggerApp {
     pub modal_billable: bool,
     pub modal_desc: String,
     pub modal_color: String,
+    /// Box icon being edited in the modal (base64 PNG), if any.
+    pub modal_icon: Option<String>,
 
     // Manual Entry Modal (from Report view)
     pub manual_modal_open: bool,
     pub manual_modal_card_id: Option<String>,
+    /// Client picked in the manual entry modal; `None` shows every project box.
+    pub manual_modal_client: Option<String>,
 
     // Settings & Recovery Modals
     pub settings_modal_open: bool,
@@ -133,32 +227,58 @@ pub struct WorkLoggerApp {
     /// When the sync folder was last checked for changes from other Macs
     last_sync_scan: Instant,
     last_checkpoint: Instant,
+    last_backup: Instant,
     /// Debounce: last start/pause toggle per card, to swallow accidental double-clicks.
     last_toggle: Option<(String, Instant)>,
 }
 
 impl WorkLoggerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let config = load_or_create_local_config();
+        let mut config = load_or_create_local_config();
         install_fonts(&cc.egui_ctx);
         apply_egui_theme(&cc.egui_ctx, config.theme);
+
+        // Older versions kept the data in the sync folder itself. Move to internal
+        // storage once: fill it from the folder (which is left exactly as it is).
+        let internal = crate::storage::internal_data_dir();
+        let set_aside = crate::storage::local_config_dir().join(format!(
+            "data-before-internal-storage-{}",
+            Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        let mut startup_notice = None;
+        match crate::storage::adopt_internal_storage(&mut config, &internal, &set_aside) {
+            Ok(true) => {
+                let _ = save_local_config(&config);
+                if let Some(folder) = config.sync_dir.clone() {
+                    // Only files already on this Mac; the rest follow in the background
+                    let mut mirror = Mirror::new(&internal, &config.device_id);
+                    let own = mirror.publish(&folder, Downloads::Skip);
+                    let others = mirror.fetch(&folder, Downloads::Skip);
+                    if let Some(err) = own.error.or(others.error) {
+                        startup_notice = Some(format!(
+                            "{err}. Your data will appear as soon as the sync folder is reachable."
+                        ));
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(err) => startup_notice = Some(format!("Couldn't set up local storage: {err}")),
+        }
 
         let storage = StorageManager::new(
             config.data_dir.clone(),
             config.device_id.clone(),
             config.device_name.clone(),
         );
-        let mut startup_notice = None;
         if let Err(err) = storage.load() {
             startup_notice = Some(format!("Couldn't open the data folder: {err}"));
         }
 
         let mut engine = WorkEngine::new();
         engine.set_cards(storage.cards());
-        // Sample boxes only on a brand-new, local-only install. In a sync folder the
+        // Sample boxes only on a brand-new, local-only install. With a sync folder the
         // other Mac's data may still be downloading; never seed junk into it.
-        let default_dir = crate::storage::local_config_dir().join("data");
-        if !storage.has_any_cards() && config.data_dir == default_dir {
+        if !storage.has_any_cards() && config.sync_dir.is_none() && config.data_dir == internal {
             engine.seed_starter_cards();
             let _ = storage.commit_cards(&engine.cards);
         }
@@ -180,7 +300,22 @@ impl WorkLoggerApp {
         let now = Utc::now();
         let pending_recoveries = engine.detect_recovery_items(now, config.recovery_gap_mins);
 
-        let watcher_pair = storage.start_watcher(cc.egui_ctx.clone());
+        let watcher_pair = config
+            .sync_dir
+            .as_deref()
+            .and_then(|dir| crate::storage::start_watcher(dir, cc.egui_ctx.clone()));
+        let publisher = MirrorWorker::start(
+            "sync-publish",
+            Mirror::new(&config.data_dir, &config.device_id),
+            cc.egui_ctx.clone(),
+            Mirror::publish,
+        );
+        let fetcher = MirrorWorker::start(
+            "sync-fetch",
+            Mirror::new(&config.data_dir, &config.device_id),
+            cc.egui_ctx.clone(),
+            Mirror::fetch,
+        );
         let (_watcher, sync_rx) = match watcher_pair {
             Some((w, rx)) => (Some(w), Some(rx)),
             None => (None, None),
@@ -196,6 +331,9 @@ impl WorkLoggerApp {
             engine,
             _watcher,
             sync_rx,
+            publisher,
+            fetcher,
+            sync_asked: false,
             active_view: ActiveView::Canvas,
             canvas_filter: CanvasFilter::All,
             last_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 720.0)),
@@ -227,8 +365,10 @@ impl WorkLoggerApp {
             modal_billable: true,
             modal_desc: String::new(),
             modal_color: "#22c55e".to_string(),
+            modal_icon: None,
             manual_modal_open: false,
             manual_modal_card_id: None,
+            manual_modal_client: None,
             settings_modal_open: false,
             archived_modal_open: false,
             selected_cards: Default::default(),
@@ -251,11 +391,15 @@ impl WorkLoggerApp {
             last_notes_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 720.0)),
             pending_recoveries,
             toast: startup_notice.map(|m| (m, Instant::now())),
-            last_sync_scan: Instant::now(),
+            // First pass right after startup
+            last_sync_scan: Instant::now()
+                .checked_sub(SYNC_EVERY)
+                .unwrap_or_else(Instant::now),
             // First checkpoint right after startup
             last_checkpoint: Instant::now()
                 .checked_sub(CHECKPOINT_EVERY)
                 .unwrap_or_else(Instant::now),
+            last_backup: Instant::now(),
             last_toggle: None,
         }
     }
@@ -613,7 +757,30 @@ impl WorkLoggerApp {
         self.save_active_timers();
     }
 
+    /// Name of the Mac whose running timer makes this box read-only here. A box
+    /// with a timer running on this Mac too is never locked, so it can be paused.
+    pub fn card_locked_by(&self, card_id: &str) -> Option<&str> {
+        if self.engine.is_card_running(card_id) {
+            return None;
+        }
+        self.engine.remote_active.get(card_id).map(String::as_str)
+    }
+
+    /// True (after telling the user) if the box is read-only right now.
+    fn refuse_if_locked(&mut self, card_id: &str) -> bool {
+        let Some(device) = self.card_locked_by(card_id).map(str::to_string) else {
+            return false;
+        };
+        self.show_toast(format!(
+            "Locked: this box's timer is running on {device}. It unlocks when that timer stops."
+        ));
+        true
+    }
+
     pub fn toggle_card_timer(&mut self, card_id: &str) {
+        if self.refuse_if_locked(card_id) {
+            return;
+        }
         if let Some((last_id, at)) = &self.last_toggle {
             if last_id == card_id && at.elapsed() < Duration::from_millis(500) {
                 return;
@@ -657,6 +824,9 @@ impl WorkLoggerApp {
     }
 
     pub fn fix_card_typo(&mut self, card_id: &str, new_desc: String) {
+        if self.refuse_if_locked(card_id) {
+            return;
+        }
         let cleaned = new_desc.trim().to_string();
         if cleaned.is_empty() {
             return;
@@ -669,6 +839,9 @@ impl WorkLoggerApp {
     }
 
     pub fn switch_card_task(&mut self, card_id: &str, new_desc: String) {
+        if self.refuse_if_locked(card_id) {
+            return;
+        }
         let now = Utc::now();
         let cleaned = new_desc.trim().to_string();
         let prev_secs = self.engine.current_session_secs(card_id, now);
@@ -689,6 +862,45 @@ impl WorkLoggerApp {
         } else {
             self.show_toast("Started new session");
         }
+    }
+
+    /// Ends the box's open session, running or paused: its time goes to history
+    /// and the counter returns to zero, so the next start is a new session.
+    pub fn stop_card_timer(&mut self, card_id: &str) {
+        let Some(timer) = self.engine.active_timers.get(card_id).cloned() else {
+            return;
+        };
+        // An interrupted-timer prompt decides how much of this session counts
+        if self.pending_recoveries.iter().any(|i| i.card_id == card_id) {
+            return;
+        }
+        let now = Utc::now();
+        let secs = timer.elapsed_secs(now);
+        let earlier = self.engine.sessions.get(&timer.session_id).cloned();
+        if let Some(ev) = self
+            .engine
+            .commit_active_timer(card_id, &self.config.device_id, now)
+        {
+            if let Err(err) = self.storage.append_session_event(&ev) {
+                // Not saved: keep the session open rather than lose its time
+                match earlier {
+                    Some(rec) => self.engine.sessions.insert(rec.id.clone(), rec),
+                    None => self.engine.sessions.remove(&timer.session_id),
+                };
+                self.engine.active_timers.insert(card_id.to_string(), timer);
+                self.show_toast(format!("Couldn't save the session, timer kept: {err}"));
+                return;
+            }
+        }
+        self.last_heartbeat_at = now;
+        self.save_active_timers();
+        self.show_toast(if secs > 0 {
+            format!("Stopped · {} logged", format_hms(secs))
+        } else {
+            "Stopped".to_string()
+        });
+        // Publish right away so the box unlocks on the other Mac
+        self.sync_now();
     }
 
     pub fn commit_card_active_session(&mut self, card_id: &str) {
@@ -765,6 +977,9 @@ impl WorkLoggerApp {
     /// session from history). Any current session with time on it is logged first, so
     /// nothing is lost or merged; logged sessions stay append-only for safe sync.
     pub fn continue_with_description(&mut self, card_id: &str, description: String) {
+        if self.refuse_if_locked(card_id) {
+            return;
+        }
         let desc = description.trim().to_string();
         let now = Utc::now();
         let running = self.engine.is_card_running(card_id);
@@ -815,6 +1030,9 @@ impl WorkLoggerApp {
     }
 
     pub fn archive_card(&mut self, card_id: &str) {
+        if self.refuse_if_locked(card_id) {
+            return;
+        }
         let now = Utc::now();
         if let Some(ev) = self
             .engine
@@ -847,9 +1065,13 @@ impl WorkLoggerApp {
         self.modal_billable = true;
         self.modal_desc.clear();
         self.modal_color = "#22c55e".to_string();
+        self.modal_icon = None;
     }
 
     pub fn open_edit_client_modal(&mut self, card_id: &str) {
+        if self.refuse_if_locked(card_id) {
+            return;
+        }
         if let Some(card) = self.engine.cards.iter().find(|c| c.id == card_id) {
             self.client_modal_open = true;
             self.client_modal_edit_id = Some(card.id.clone());
@@ -859,6 +1081,7 @@ impl WorkLoggerApp {
             self.modal_billable = card.billable;
             self.modal_desc = card.current_desc.clone();
             self.modal_color = card.color_hex.clone();
+            self.modal_icon = card.icon.clone();
         }
     }
 
@@ -890,6 +1113,7 @@ impl WorkLoggerApp {
                 };
                 card.current_desc = desc.clone();
                 card.color_hex = self.modal_color.clone();
+                card.icon = self.modal_icon.clone();
                 card.updated_at = Utc::now();
             }
             // A memo changed here also applies to the session already running,
@@ -917,16 +1141,22 @@ impl WorkLoggerApp {
                 x = (x / 20.0).round() * 20.0;
                 y = (y / 20.0).round() * 20.0;
             }
-            self.engine.add_card(
-                title.clone(),
-                client,
-                self.modal_billable,
-                self.modal_rate,
-                self.modal_color.clone(),
-                desc,
-                x,
-                y,
-            );
+            let new_id = self
+                .engine
+                .add_card(
+                    title.clone(),
+                    client,
+                    self.modal_billable,
+                    self.modal_rate,
+                    self.modal_color.clone(),
+                    desc,
+                    x,
+                    y,
+                )
+                .id;
+            if let Some(card) = self.engine.cards.iter_mut().find(|c| c.id == new_id) {
+                card.icon = self.modal_icon.clone();
+            }
             self.show_toast(format!("Added \"{title}\" to canvas"));
         }
 
@@ -944,13 +1174,92 @@ impl WorkLoggerApp {
         self.settings_modal_open = true;
     }
 
-    pub fn switch_data_folder(&mut self, ctx: &egui::Context, new_dir: PathBuf) {
-        // Save anything pending so it travels along
+    /// Puts everything still only in memory into the logs: typed note text, box
+    /// and note edits, and running timers' time so far.
+    fn flush_pending(&mut self) {
         self.commit_pending_note_text();
         self.save_workspace();
         self.save_notes();
-        // Untouched sample boxes stay behind rather than landing on a shared board
-        let drop_ids: std::collections::HashSet<String> = self
+        self.checkpoint_sessions();
+    }
+
+    /// Shows what the storage holds after it took in data from elsewhere.
+    fn show_storage_state(&mut self, items: bool, sessions: bool) {
+        if items {
+            let cards = self.storage.cards();
+            if !crate::sync::same_items(&cards, &self.engine.cards) {
+                self.engine.set_cards(cards);
+            }
+            let notes = self.storage.notes();
+            if !crate::sync::same_items(&notes, &self.notes.notes) {
+                self.notes.set_notes(notes);
+            }
+        }
+        if sessions {
+            self.engine.apply_events(self.storage.session_events());
+        }
+    }
+
+    /// Saves one file with everything: boxes, notes and all time sessions.
+    pub fn export_backup(&mut self, path: &std::path::Path) {
+        self.flush_pending();
+        match self.storage.export_backup(path) {
+            Ok(counts) => self.show_toast(format!(
+                "Backup saved: {} time entries, boxes and notes",
+                counts.sessions
+            )),
+            Err(err) => self.show_toast(format!("Backup failed: {err}")),
+        }
+    }
+
+    /// Merges a backup file in. Nothing here is removed; a copy of the current
+    /// data is kept first, next to the daily backups.
+    pub fn restore_backup(&mut self, path: &std::path::Path) {
+        self.flush_pending();
+        let before = crate::storage::local_config_dir()
+            .join("backups")
+            .join(format!("before-restore-{}.json", Local::now().format("%Y%m%d-%H%M%S")));
+        if let Err(err) = self.storage.export_backup(&before) {
+            self.show_toast(format!("Restore cancelled, couldn't save a safety copy first: {err}"));
+            return;
+        }
+        match self.storage.restore_backup(path) {
+            Ok(counts) => {
+                self.show_storage_state(counts.changes > 0, counts.sessions > 0);
+                self.show_toast(if counts == crate::storage::BackupCounts::default() {
+                    "Nothing to restore: everything in that backup is already here".to_string()
+                } else {
+                    format!(
+                        "Restored {} time entries and {} box/note changes",
+                        counts.sessions, counts.changes
+                    )
+                });
+            }
+            Err(err) => self.show_toast(format!("Restore failed: {err}")),
+        }
+    }
+
+    /// Starts sharing through `folder` (inside Google Drive, Dropbox...). This Mac's
+    /// data is added to whatever another Mac keeps there, and theirs comes here;
+    /// nothing in internal storage or in a previously used folder is removed.
+    pub fn set_sync_folder(&mut self, ctx: &egui::Context, folder: PathBuf) {
+        if self.config.sync_dir.as_ref() == Some(&folder) {
+            return;
+        }
+        if folder.starts_with(crate::storage::local_config_dir()) {
+            self.show_toast("Pick a folder in your cloud drive, not the app's own folder");
+            return;
+        }
+        let probe = folder.join(format!(".write-probe-{}.tmp", uuid::Uuid::new_v4().simple()));
+        if let Err(err) = std::fs::write(&probe, b"ok") {
+            self.show_toast(format!("Could not use folder: {err}"));
+            return;
+        }
+        let _ = std::fs::remove_file(&probe);
+
+        self.flush_pending();
+        // Untouched sample boxes are removed rather than landing on a shared board
+        let samples: Vec<String> = self
             .engine
             .cards
             .iter()
@@ -961,51 +1270,89 @@ impl WorkLoggerApp {
             })
             .map(|c| c.id.clone())
             .collect();
+        if !samples.is_empty() && self.storage.delete_cards(&samples).is_ok() {
+            self.engine.set_cards(self.storage.cards());
+        }
 
-        match self.storage.switch_data_dir(new_dir.clone(), &drop_ids) {
-            Ok(report) => {
-                self.config.data_dir = new_dir;
-                self.save_config();
-                self.engine.set_cards(self.storage.cards());
-                self.notes.set_notes(self.storage.notes());
-                self.engine.apply_events(self.storage.session_events());
-                self.refresh_remote_timers();
-                if let Some((w, rx)) = self.storage.start_watcher(ctx.clone()) {
-                    self._watcher = Some(w);
-                    self.sync_rx = Some(rx);
-                }
-                self.show_toast(if report.target_had_data {
-                    "Joined sync folder: this Mac's data was added to what's already there"
-                } else {
-                    "Moved your data to the new folder (the old folder is kept as a backup)"
-                });
+        match crate::storage::start_watcher(&folder, ctx.clone()) {
+            Some((w, rx)) => {
+                self._watcher = Some(w);
+                self.sync_rx = Some(rx);
             }
-            Err(err) => {
-                self.show_toast(format!("Could not use folder: {err}"));
+            None => {
+                self._watcher = None;
+                self.sync_rx = None;
             }
+        }
+        self.config.sync_dir = Some(folder);
+        self.save_config();
+        self.publisher.last_done = None;
+        self.fetcher.last_done = None;
+        self.sync_now();
+        self.show_toast("Sync folder set: this Mac's data is being added to it");
+    }
+
+    /// Stops sharing. Everything stays in internal storage and in the folder.
+    pub fn stop_syncing(&mut self) {
+        self.config.sync_dir = None;
+        self._watcher = None;
+        self.sync_rx = None;
+        self.sync_asked = false;
+        self.save_config();
+        self.show_toast("Sync turned off: your data stays on this Mac");
+    }
+
+    /// Publishes and fetches right away instead of at the next regular check.
+    pub fn sync_now(&mut self) {
+        let Some(folder) = self.config.sync_dir.clone() else {
+            return;
+        };
+        self.flush_pending();
+        self.last_sync_scan = Instant::now();
+        self.publisher.send(&folder);
+        self.fetcher.send(&folder);
+        self.sync_asked = true;
+    }
+
+    pub fn sync_status(&self) -> SyncStatus {
+        if self.config.sync_dir.is_none() {
+            return SyncStatus::Off;
+        }
+        if self.publisher.slow() || self.fetcher.slow() {
+            return SyncStatus::NotResponding;
+        }
+        if let Some(err) = self.publisher.last_error.as_ref().or(self.fetcher.last_error.as_ref()) {
+            return SyncStatus::Problem(err.clone());
+        }
+        match (self.publisher.last_done, self.fetcher.last_done) {
+            (Some(a), Some(b)) => SyncStatus::Synced(a.min(b)),
+            _ => SyncStatus::Syncing,
         }
     }
 
-    /// Brings in changes other Macs made. This Mac's own pending edits are saved
-    /// first, so nothing local is ever replaced by older data.
-    pub fn reload_from_disk(&mut self) -> bool {
+    /// The sync state in a sentence, for the header tooltip and Settings.
+    pub fn sync_status_text(&self) -> String {
+        match self.sync_status() {
+            SyncStatus::Off => "Not syncing: your data stays on this Mac".to_string(),
+            SyncStatus::Syncing => "Syncing…".to_string(),
+            SyncStatus::Synced(at) => format!("Synced at {}", at.format("%H:%M:%S")),
+            SyncStatus::NotResponding => {
+                "Sync folder isn't responding: is your cloud drive app running and online? \
+                 Everything keeps being saved on this Mac."
+                    .to_string()
+            }
+            SyncStatus::Problem(err) => format!("Sync problem: {err}"),
+        }
+    }
+
+    /// Reads in what the mirror put into internal storage. This Mac's own pending
+    /// edits are saved first, so nothing local is ever replaced by older data.
+    fn take_in_fetched(&mut self) -> bool {
         self.commit_pending_note_text();
         self.save_workspace();
         self.save_notes();
         let r = self.storage.refresh();
-        if r.items {
-            let cards = self.storage.cards();
-            if !crate::sync::same_items(&cards, &self.engine.cards) {
-                self.engine.set_cards(cards);
-            }
-            let notes = self.storage.notes();
-            if !crate::sync::same_items(&notes, &self.notes.notes) {
-                self.notes.set_notes(notes);
-            }
-        }
-        if r.sessions {
-            self.engine.apply_events(self.storage.session_events());
-        }
+        self.show_storage_state(r.items, r.sessions);
         self.refresh_remote_timers();
         r.any()
     }
@@ -1037,21 +1384,64 @@ impl WorkLoggerApp {
     }
 
     fn poll_external_sync(&mut self) {
+        let mut fetched = false;
+        while let Ok(outcome) = self.publisher.results.try_recv() {
+            self.publisher.finished(&outcome);
+            fetched |= outcome.fetched;
+        }
+        while let Ok(outcome) = self.fetcher.results.try_recv() {
+            self.fetcher.finished(&outcome);
+            fetched |= outcome.fetched;
+        }
+        let news = fetched && self.take_in_fetched();
+        if news {
+            self.show_toast("Synced updates from your other Mac");
+        }
+        if self.sync_asked && !self.publisher.busy && !self.fetcher.busy {
+            self.sync_asked = false;
+            match self.sync_status() {
+                SyncStatus::Problem(err) => self.show_toast(format!("Sync problem: {err}")),
+                _ if !news => self.show_toast("Synced"),
+                _ => {}
+            }
+        }
+
+        let Some(folder) = self.config.sync_dir.clone() else {
+            return;
+        };
         let mut notified = false;
         if let Some(rx) = &self.sync_rx {
             while rx.try_recv().is_ok() {
                 notified = true;
             }
         }
-        // Cloud drives don't always raise file events, so also check every few seconds
-        let due = self.last_sync_scan.elapsed() >= Duration::from_secs(4);
-        if !(notified || due) {
+        if !(notified || self.last_sync_scan.elapsed() >= SYNC_EVERY) {
             return;
         }
         self.last_sync_scan = Instant::now();
-        if self.reload_from_disk() {
-            self.show_toast("Synced updates from your other Mac");
+        // Locks expire by the clock, not only when something new arrives
+        self.refresh_remote_timers();
+        // A half still waiting on the cloud drive is left alone; the other carries on
+        self.publisher.send(&folder);
+        self.fetcher.send(&folder);
+    }
+
+    /// On quit: gives this Mac's last changes a few seconds to reach the sync
+    /// folder. If the folder isn't answering they go out at the next launch.
+    fn publish_before_exit(&mut self) {
+        let Some(folder) = self.config.sync_dir.clone() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let left = |d: Instant| d.saturating_duration_since(Instant::now());
+        if self.publisher.busy {
+            if self.publisher.results.recv_timeout(left(deadline)).is_err() {
+                return;
+            }
+            self.publisher.busy = false;
         }
+        self.publisher.send(&folder);
+        let _ = self.publisher.results.recv_timeout(left(deadline));
     }
 
     fn handle_heartbeat_and_sleep_detection(&mut self) {
@@ -1082,6 +1472,11 @@ impl WorkLoggerApp {
 
         if self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY {
             self.checkpoint_sessions();
+        }
+        if self.last_backup.elapsed() >= BACKUP_EVERY {
+            self.last_backup = Instant::now();
+            self.flush_pending();
+            self.storage.backup_snapshot();
         }
     }
 
@@ -1190,5 +1585,6 @@ impl eframe::App for WorkLoggerApp {
         self.save_workspace();
         self.save_active_timers();
         self.checkpoint_sessions();
+        self.publish_before_exit();
     }
 }

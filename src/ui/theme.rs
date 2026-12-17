@@ -213,7 +213,20 @@ pub fn apply_egui_theme(ctx: &egui::Context, mode: ThemeMode) {
     style.spacing.combo_height = 240.0;
     style.spacing.icon_width = 16.0;
     style.spacing.icon_width_inner = 9.0;
-    style.spacing.scroll = egui::style::ScrollStyle::floating();
+    // Native-style overlay scrollbar: a thin rounded thumb with no track,
+    // hidden until the pointer is over the scroll area.
+    let mut scroll = egui::style::ScrollStyle::floating();
+    scroll.bar_width = 8.0;
+    scroll.floating_width = 4.0;
+    scroll.bar_inner_margin = 0.0;
+    scroll.bar_outer_margin = 3.0;
+    scroll.dormant_background_opacity = 0.0;
+    scroll.active_background_opacity = 0.0;
+    scroll.interact_background_opacity = 0.0;
+    scroll.dormant_handle_opacity = 0.0;
+    scroll.active_handle_opacity = 0.45;
+    scroll.interact_handle_opacity = 0.7;
+    style.spacing.scroll = scroll;
 
     let mut visuals = if pal.is_dark {
         Visuals::dark()

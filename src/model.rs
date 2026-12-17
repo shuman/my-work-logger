@@ -11,6 +11,34 @@ pub const COLOR_PRESETS: [(&str, &str); 6] = [
     ("Rose", "#f43f5e"),
 ];
 
+/// Extended swatch grid shown by the "+" button in the box color picker (8 x 3).
+pub const COLOR_PALETTE: [(&str, &str); 24] = [
+    ("Red", "#ef4444"),
+    ("Orange", "#f97316"),
+    ("Amber", "#f59e0b"),
+    ("Yellow", "#eab308"),
+    ("Lime", "#84cc16"),
+    ("Emerald", "#22c55e"),
+    ("Green", "#10b981"),
+    ("Teal", "#14b8a6"),
+    ("Cyan", "#06b6d4"),
+    ("Sky", "#0ea5e9"),
+    ("Blue", "#3b82f6"),
+    ("Indigo", "#6366f1"),
+    ("Violet", "#8b5cf6"),
+    ("Purple", "#a855f7"),
+    ("Fuchsia", "#d946ef"),
+    ("Pink", "#ec4899"),
+    ("Rose", "#f43f5e"),
+    ("Crimson", "#be123c"),
+    ("Brown", "#a16207"),
+    ("Olive", "#4d7c0f"),
+    ("Pine", "#0f766e"),
+    ("Navy", "#1d4ed8"),
+    ("Plum", "#7e22ce"),
+    ("Slate", "#64748b"),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProjectCard {
     pub id: String,
@@ -26,6 +54,9 @@ pub struct ProjectCard {
     pub archived: bool,
     #[serde(default)]
     pub current_desc: String,
+    /// Optional icon shown before the title: a small base64 PNG (see `crate::icon`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -211,7 +242,12 @@ pub enum ThemeMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalConfig {
+    /// Internal storage: the only folder the app itself reads and writes.
     pub data_dir: PathBuf,
+    /// Folder shared with other Macs through a cloud drive, if any. Only the
+    /// background sync touches it (see `mirror.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_dir: Option<PathBuf>,
     pub device_id: String,
     pub device_name: String,
     #[serde(default)]
@@ -283,6 +319,10 @@ pub enum DateRangePreset {
     Today,
     ThisWeek,
     ThisMonth,
+    /// Days 1-15 of the current month.
+    FirstHalf,
+    /// Day 16 through the last day of the current month.
+    SecondHalf,
     Custom,
 }
 

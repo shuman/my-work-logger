@@ -1,6 +1,7 @@
 use crate::app::WorkLoggerApp;
 use crate::model::{
-    format_hms, format_short_hm, RecoveryAction, RoundingRule, ThemeMode, COLOR_PRESETS,
+    format_hms, format_short_hm, RecoveryAction, RoundingRule, ThemeMode, COLOR_PALETTE,
+    COLOR_PRESETS,
 };
 use crate::ui::theme::{bold, duration_field, 
     apply_egui_theme, close_icon_button, mix_color, parse_hex_color, render_modal_scrim, Palette,
@@ -121,6 +122,7 @@ fn render_client_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palett
 
     let mut save = false;
     let mut close = clicked_scrim || esc_pressed;
+    let mut choose_icon = false;
 
     egui::Window::new("client_modal_window")
         .title_bar(false)
@@ -145,7 +147,7 @@ fn render_client_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palett
                             .color(pal.text_primary),
                     );
                     ui.label(
-                        RichText::new("Configure client grouping, billing rate, and sticky-note color.")
+                        RichText::new("Configure client grouping, billing rate, and box color.")
                             .size(13.0)
                             .color(pal.text_muted),
                     );
@@ -280,11 +282,17 @@ fn render_client_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palett
                 let selected_name = COLOR_PRESETS
                     .iter()
                     .find(|(_, hex)| *hex == app.modal_color)
+                    .or_else(|| {
+                        COLOR_PALETTE
+                            .iter()
+                            .find(|(_, hex)| hex.eq_ignore_ascii_case(&app.modal_color))
+                    })
                     .map(|(n, _)| *n)
                     .unwrap_or("Custom");
+                let is_preset = COLOR_PRESETS.iter().any(|(_, hex)| *hex == app.modal_color);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Sticky Note Color")
+                        RichText::new("Box Color")
                             .size(13.5)
                             .family(bold())
                             .color(pal.text_secondary),
@@ -327,6 +335,160 @@ fn render_client_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palett
                             app.modal_color = hex.to_string();
                         }
                     }
+
+                    // "+" swatch: opens the extended palette. When the current color
+                    // is not one of the quick presets, it shows that color as selected.
+                    let popup_id = ui.make_persistent_id("box_color_palette_popup");
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let painter = ui.painter();
+                    let c = rect.center();
+                    if is_preset {
+                        painter.circle_filled(c, 13.0, pal.bg_input);
+                        painter.circle_stroke(
+                            c,
+                            13.0,
+                            Stroke::new(
+                                1.2_f32,
+                                if resp.hovered() {
+                                    pal.text_muted
+                                } else {
+                                    pal.border_strong
+                                },
+                            ),
+                        );
+                    } else {
+                        painter.circle_stroke(c, 16.5, Stroke::new(2.4_f32, pal.text_primary));
+                        painter.circle_filled(c, 13.0, parse_hex_color(&app.modal_color));
+                    }
+                    let plus = Stroke::new(
+                        1.8_f32,
+                        if is_preset {
+                            pal.text_secondary
+                        } else {
+                            Color32::WHITE
+                        },
+                    );
+                    painter.line_segment([c - Vec2::new(5.0, 0.0), c + Vec2::new(5.0, 0.0)], plus);
+                    painter.line_segment([c - Vec2::new(0.0, 5.0), c + Vec2::new(0.0, 5.0)], plus);
+                    let resp = resp.on_hover_text("More colors");
+                    if resp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(popup_id));
+                    }
+                    egui::popup_below_widget(
+                        ui,
+                        popup_id,
+                        &resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                            let mut picked = false;
+                            for row in COLOR_PALETTE.chunks(8) {
+                                ui.horizontal(|ui| {
+                                    for (name, hex) in row {
+                                        let selected =
+                                            hex.eq_ignore_ascii_case(&app.modal_color);
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::splat(28.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        let painter = ui.painter();
+                                        if selected || resp.hovered() {
+                                            painter.circle_stroke(
+                                                rect.center(),
+                                                13.5,
+                                                Stroke::new(
+                                                    2.0_f32,
+                                                    if selected {
+                                                        pal.text_primary
+                                                    } else {
+                                                        pal.text_muted
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        painter.circle_filled(
+                                            rect.center(),
+                                            10.5,
+                                            parse_hex_color(hex),
+                                        );
+                                        if resp.on_hover_text(*name).clicked() {
+                                            app.modal_color = hex.to_string();
+                                            picked = true;
+                                        }
+                                    }
+                                });
+                            }
+                            if picked {
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        },
+                    );
+                });
+            });
+
+            // Icon Row
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Icon")
+                            .size(13.5)
+                            .family(bold())
+                            .color(pal.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new("•  optional, shown before the title")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (slot, _) =
+                        ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(slot, CornerRadius::same(8), pal.bg_input);
+                    ui.painter().rect_stroke(
+                        slot,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, pal.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let drawn = app.modal_icon.as_deref().is_some_and(|b64| {
+                        crate::icon::paint_icon(ui, b64, slot.shrink(6.0), Color32::WHITE)
+                    });
+                    if !drawn {
+                        // No icon: preview the accent dot the box shows instead
+                        ui.painter().circle_filled(
+                            slot.center(),
+                            5.0,
+                            parse_hex_color(&app.modal_color),
+                        );
+                    }
+                    let label = if app.modal_icon.is_some() {
+                        "Change Image…"
+                    } else {
+                        "Choose Image…"
+                    };
+                    if ui
+                        .add(secondary_btn(label, pal, 0.0))
+                        .on_hover_text("PNG, JPG, ICO, SVG, GIF, WebP or BMP")
+                        .clicked()
+                    {
+                        choose_icon = true;
+                    }
+                    if app.modal_icon.is_some()
+                        && ui.add(secondary_btn("Remove", pal, 0.0)).clicked()
+                    {
+                        app.modal_icon = None;
+                    }
                 });
             });
 
@@ -350,6 +512,20 @@ fn render_client_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palett
             });
         });
 
+    if choose_icon {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &crate::icon::ICON_EXTENSIONS)
+            .pick_file()
+        {
+            match crate::icon::load_icon_file(&path) {
+                Ok(icon) => app.modal_icon = Some(icon),
+                Err(msg) => app.show_toast(msg),
+            }
+        }
+        // Don't let the click that dismissed the file dialog also dismiss the modal
+        return;
+    }
+
     if save {
         app.submit_client_modal();
     } else if close {
@@ -365,15 +541,54 @@ fn render_manual_entry_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
     let clicked_scrim = render_modal_scrim(ctx, "manual_modal_scrim", pal);
     let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
 
+    let client_label = |c: &str| -> String {
+        if c.trim().is_empty() {
+            "No client".to_string()
+        } else {
+            c.to_string()
+        }
+    };
+
+    // Clients that have at least one active project box
+    let mut clients: Vec<String> = Vec::new();
+    for c in app.engine.cards.iter().filter(|c| !c.archived) {
+        if !clients.contains(&c.client) {
+            clients.push(c.client.clone());
+        }
+    }
+    clients.sort();
+    if let Some(sel) = &app.manual_modal_client {
+        if !clients.contains(sel) {
+            app.manual_modal_client = None;
+        }
+    }
+
+    // Project boxes, narrowed to the selected client
     let cards: Vec<(String, String)> = app
         .engine
         .cards
         .iter()
         .filter(|c| !c.archived)
-        .map(|c| (c.id.clone(), format!("{}  ({})", c.title, c.client)))
+        .filter(|c| {
+            app.manual_modal_client
+                .as_ref()
+                .is_none_or(|sel| *sel == c.client)
+        })
+        .map(|c| {
+            let label = if app.manual_modal_client.is_some() {
+                c.title.clone()
+            } else {
+                format!("{}  ({})", c.title, client_label(&c.client))
+            };
+            (c.id.clone(), label)
+        })
         .collect();
 
-    if app.manual_modal_card_id.is_none() {
+    let selection_valid = app
+        .manual_modal_card_id
+        .as_ref()
+        .is_some_and(|id| cards.iter().any(|(cid, _)| cid == id));
+    if !selection_valid {
         app.manual_modal_card_id = cards.first().map(|(id, _)| id.clone());
     }
 
@@ -415,6 +630,34 @@ fn render_manual_entry_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
             });
 
             ui.separator();
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    RichText::new("Select Client")
+                        .size(13.5)
+                        .family(bold())
+                        .color(pal.text_secondary),
+                );
+                let selected_client = app
+                    .manual_modal_client
+                    .as_deref()
+                    .map(client_label)
+                    .unwrap_or_else(|| "All Clients".to_string());
+                egui::ComboBox::from_id_salt("manual_entry_client_combo")
+                    .width(ui.available_width())
+                    .selected_text(RichText::new(selected_client).size(14.0))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut app.manual_modal_client, None, "All Clients");
+                        for cl in &clients {
+                            ui.selectable_value(
+                                &mut app.manual_modal_client,
+                                Some(cl.clone()),
+                                client_label(cl),
+                            );
+                        }
+                    });
+            });
 
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -877,6 +1120,11 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
     let mut close = clicked_scrim || esc_pressed;
     let mut pick_folder = false;
     let mut open_finder = false;
+    let mut sync_now = false;
+    let mut stop_sync = false;
+    let mut export_backup = false;
+    let mut restore_backup = false;
+    let mut open_backups = false;
     let mut config_changed = false;
 
     egui::Window::new("settings_modal_window")
@@ -902,7 +1150,7 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
                             .color(pal.text_primary),
                     );
                     ui.label(
-                        RichText::new("Preferences stay local to this Mac; time logs sync via your chosen folder.")
+                        RichText::new("Your data is stored on this Mac and shared through a folder you choose.")
                             .size(13.0)
                             .color(pal.text_muted),
                     );
@@ -920,18 +1168,19 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
             section_card(ui, pal, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(
-                    RichText::new("Data & Sync Folder (Dropbox / Google Drive)")
+                    RichText::new("Sync Folder (Google Drive / Dropbox / iCloud Drive)")
                         .size(14.5)
                         .family(bold())
                         .color(pal.text_primary),
                 );
                 ui.label(
-                    RichText::new("Point this to any synced folder. Each computer writes its own monthly .jsonl log so multiple Macs merge cleanly with zero database corruption.")
+                    RichText::new("Your data is stored on this Mac. To share it with another Mac, pick a folder inside a cloud drive: each Mac adds its own log files there and picks up the others'. The app keeps working when the drive is offline or closed.")
                         .size(13.0)
                         .color(pal.text_secondary),
                 );
 
                 // Recessed Path Box
+                let syncing = app.config.sync_dir.is_some();
                 egui::Frame::new()
                     .fill(pal.bg_input)
                     .stroke(Stroke::new(1.0_f32, pal.border_strong))
@@ -939,25 +1188,69 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
                     .inner_margin(egui::Margin::symmetric(12, 9))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        let path = match &app.config.sync_dir {
+                            Some(dir) => dir.display().to_string(),
+                            None => "No folder chosen".to_string(),
+                        };
                         ui.label(
-                            RichText::new(app.config.data_dir.display().to_string())
+                            RichText::new(path)
                                 .font(FontId::monospace(13.0))
-                                .color(pal.text_primary),
+                                .color(if syncing { pal.text_primary } else { pal.text_muted }),
                         );
                     });
+                ui.label(
+                    RichText::new(app.sync_status_text())
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
 
                 ui.horizontal(|ui| {
                     if ui
-                        .add(primary_btn("Choose Folder…", pal, 152.0))
+                        .add(primary_btn("Choose Folder…", pal, 132.0))
                         .clicked()
                     {
                         pick_folder = true;
                     }
-                    if ui
-                        .add(secondary_btn("Open in Finder", pal, 140.0))
-                        .clicked()
-                    {
-                        open_finder = true;
+                    if syncing {
+                        if ui.add(secondary_btn("Sync Now", pal, 92.0)).clicked() {
+                            sync_now = true;
+                        }
+                        if ui
+                            .add(secondary_btn("Open in Finder", pal, 122.0))
+                            .clicked()
+                        {
+                            open_finder = true;
+                        }
+                        if ui.add(secondary_btn("Stop Syncing", pal, 108.0)).clicked() {
+                            stop_sync = true;
+                        }
+                    }
+                });
+            });
+
+            // Section: Backup
+            section_card(ui, pal, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new("Backup")
+                        .size(14.5)
+                        .family(bold())
+                        .color(pal.text_primary),
+                );
+                ui.label(
+                    RichText::new("Export saves one file with every box, note and time entry from all your Macs. Restore adds whatever is missing from a backup and never removes or replaces what's here. A backup is also kept automatically each day for 30 days.")
+                        .size(13.0)
+                        .color(pal.text_secondary),
+                );
+                ui.horizontal(|ui| {
+                    if ui.add(primary_btn("Export Backup…", pal, 152.0)).clicked() {
+                        export_backup = true;
+                    }
+                    if ui.add(secondary_btn("Restore…", pal, 110.0)).clicked() {
+                        restore_backup = true;
+                    }
+                    if ui.add(secondary_btn("Daily Backups", pal, 130.0)).clicked() {
+                        open_backups = true;
                     }
                 });
             });
@@ -1171,14 +1464,49 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
         app.save_config();
     }
     if open_finder {
-        let _ = Command::new("open").arg(&app.config.data_dir).spawn();
+        if let Some(dir) = &app.config.sync_dir {
+            let _ = Command::new("open").arg(dir).spawn();
+        }
+    }
+    if sync_now {
+        app.sync_now();
+    }
+    if stop_sync {
+        app.stop_syncing();
+    }
+    if open_backups {
+        let _ = Command::new("open")
+            .arg(crate::storage::local_config_dir().join("backups"))
+            .spawn();
+    }
+    if export_backup {
+        let name = format!(
+            "my-work-logger-backup-{}.json",
+            chrono::Local::now().format("%Y-%m-%d")
+        );
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(name)
+            .add_filter("My Work Logger backup", &["json"])
+            .save_file()
+        {
+            app.export_backup(&path);
+        }
+    }
+    if restore_backup {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("My Work Logger backup", &["json"])
+            .pick_file()
+        {
+            app.restore_backup(&path);
+        }
     }
     if pick_folder {
-        if let Some(dir) = rfd::FileDialog::new()
-            .set_directory(&app.config.data_dir)
-            .pick_folder()
-        {
-            app.switch_data_folder(ctx, dir);
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = &app.config.sync_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(dir) = dialog.pick_folder() {
+            app.set_sync_folder(ctx, dir);
         }
     }
     if close {

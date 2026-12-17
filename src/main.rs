@@ -1,6 +1,8 @@
 mod app;
 mod engine;
 mod export;
+mod icon;
+mod mirror;
 mod model;
 mod dock;
 mod sync;

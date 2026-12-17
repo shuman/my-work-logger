@@ -137,6 +137,7 @@ impl WorkEngine {
                 z_index: z,
                 archived: false,
                 current_desc: desc.to_string(),
+                icon: None,
                 updated_at: now,
             });
             self.top_z = z;
@@ -168,6 +169,7 @@ impl WorkEngine {
             z_index: self.top_z,
             archived: false,
             current_desc,
+            icon: None,
             updated_at: Utc::now(),
         };
         self.cards.push(card.clone());
@@ -211,6 +213,7 @@ impl WorkEngine {
             z_index: self.top_z,
             archived: false,
             current_desc: src.current_desc,
+            icon: src.icon,
             updated_at: Utc::now(),
         };
         self.cards.push(card.clone());
@@ -853,6 +856,15 @@ impl WorkEngine {
                 let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
                 (first, today)
             }
+            DateRangePreset::FirstHalf => {
+                let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+                let mid = NaiveDate::from_ymd_opt(today.year(), today.month(), 15).unwrap_or(today);
+                (first, mid)
+            }
+            DateRangePreset::SecondHalf => {
+                let start = NaiveDate::from_ymd_opt(today.year(), today.month(), 16).unwrap_or(today);
+                (start, last_day_of_month(today))
+            }
             DateRangePreset::Custom => {
                 if custom_start <= custom_end {
                     (custom_start, custom_end)
@@ -1450,6 +1462,44 @@ mod tests {
     }
 
     #[test]
+    fn stopping_logs_the_session_and_the_next_start_is_a_new_one() {
+        let mut engine = WorkEngine::new();
+        engine.seed_starter_cards();
+        let card = engine.cards[0].id.clone();
+        let t0 = Utc::now() - Duration::minutes(50);
+
+        // Stopped while running: everything up to the stop is logged
+        engine.toggle_timer(&card, t0);
+        let first_id = engine.active_timers[&card].session_id.clone();
+        let t1 = t0 + Duration::minutes(10);
+        assert!(engine.commit_active_timer(&card, "mac-a", t1).is_some());
+        assert!(!engine.active_timers.contains_key(&card));
+        assert_eq!(engine.current_session_secs(&card, t1), 0);
+        assert_eq!(engine.sessions[&first_id].duration_secs, 10 * 60);
+        assert_eq!(engine.card_today_secs(&card, t1), 10 * 60);
+
+        // Stopped while paused: only the time before the pause, ending at the pause
+        engine.toggle_timer(&card, t1);
+        let second_id = engine.active_timers[&card].session_id.clone();
+        assert_ne!(second_id, first_id);
+        let paused_at = t1 + Duration::minutes(5);
+        assert!(!engine.toggle_timer(&card, paused_at));
+        let t2 = paused_at + Duration::minutes(20);
+        assert!(engine.commit_active_timer(&card, "mac-a", t2).is_some());
+        let second = &engine.sessions[&second_id];
+        assert_eq!(second.duration_secs, 5 * 60);
+        assert_eq!(second.ended_at, paused_at);
+        assert_eq!(engine.sessions_for_card(&card).len(), 2);
+        assert_eq!(engine.card_today_secs(&card, t2), 15 * 60);
+
+        // Stopped before any time passed: nothing logged, timer gone
+        engine.toggle_timer(&card, t2);
+        assert!(engine.commit_active_timer(&card, "mac-a", t2).is_none());
+        assert!(!engine.active_timers.contains_key(&card));
+        assert_eq!(engine.sessions_for_card(&card).len(), 2);
+    }
+
+    #[test]
     fn resuming_a_session_paused_yesterday_starts_a_new_one() {
         let mut engine = WorkEngine::new();
         engine.seed_starter_cards();
@@ -1487,4 +1537,59 @@ mod tests {
         assert_eq!(engine.recent_memos(&card, 5), vec!["Fix login bug".to_string(), "Review PR".to_string()]);
     }
 
+}
+
+/// Last calendar day of the month `date` falls in.
+pub fn last_day_of_month(date: NaiveDate) -> NaiveDate {
+    let (y, m) = if date.month() == 12 {
+        (date.year() + 1, 1)
+    } else {
+        (date.year(), date.month() + 1)
+    };
+    NaiveDate::from_ymd_opt(y, m, 1)
+        .and_then(|d| d.pred_opt())
+        .unwrap_or(date)
+}
+
+#[cfg(test)]
+mod half_month_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn bounds(preset: DateRangePreset, y: i32, m: u32, d: u32) -> (NaiveDate, NaiveDate) {
+        let now = Local
+            .with_ymd_and_hms(y, m, d, 12, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        WorkEngine::date_bounds(preset, today, today, now)
+    }
+
+    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn half_month_bounds() {
+        assert_eq!(
+            bounds(DateRangePreset::FirstHalf, 2026, 12, 20),
+            (ymd(2026, 12, 1), ymd(2026, 12, 15))
+        );
+        assert_eq!(
+            bounds(DateRangePreset::SecondHalf, 2026, 12, 20),
+            (ymd(2026, 12, 16), ymd(2026, 12, 31))
+        );
+        assert_eq!(
+            bounds(DateRangePreset::SecondHalf, 2027, 2, 18),
+            (ymd(2027, 2, 16), ymd(2027, 2, 28))
+        );
+        assert_eq!(
+            bounds(DateRangePreset::SecondHalf, 2028, 2, 18).1,
+            ymd(2028, 2, 29)
+        );
+        assert_eq!(
+            bounds(DateRangePreset::SecondHalf, 2026, 4, 30).1,
+            ymd(2026, 4, 30)
+        );
+    }
 }

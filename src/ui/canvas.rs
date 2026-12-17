@@ -1,4 +1,4 @@
-use crate::app::{CanvasFilter, WorkLoggerApp};
+use crate::app::{CanvasFilter, SyncStatus, WorkLoggerApp};
 use crate::engine::ArrangeOp;
 use crate::model::{format_hms, ProjectCard};
 use crate::ui::theme::{bold, mix_color, overlay, paint_pencil_icon, parse_hex_color, Palette};
@@ -21,6 +21,7 @@ const MAX_ZOOM: f32 = 2.20;
 
 enum CardAction {
     ToggleTimer(String),
+    StopTimer(String),
     /// Plain click selects only this box; Shift/Cmd-click toggles it in the selection.
     SelectCard(String, bool),
     StartEditDesc(String, String),
@@ -100,21 +101,38 @@ pub fn render_canvas_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let folder_name = app
-                        .config
-                        .data_dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("data")
-                        .to_string();
-                    if ghost_button(ui, &format!("Sync: {folder_name}"), Some(pal.running_green), pal)
-                        .on_hover_text(format!(
-                            "Data folder: {}\nClick to change it in Settings",
-                            app.config.data_dir.display()
-                        ))
+                    // Sync state at a glance; click to publish and fetch right now
+                    let status = app.sync_status();
+                    let (label, dot) = match &status {
+                        SyncStatus::Off => ("Sync: off".to_string(), pal.text_muted),
+                        SyncStatus::Syncing => ("Syncing…".to_string(), pal.warning),
+                        SyncStatus::NotResponding => ("Sync: waiting".to_string(), pal.warning),
+                        SyncStatus::Problem(_) => ("Sync: problem".to_string(), pal.danger),
+                        SyncStatus::Synced(_) => {
+                            let folder = app
+                                .config
+                                .sync_dir
+                                .as_deref()
+                                .and_then(|d| d.file_name())
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("on");
+                            (format!("Sync: {folder}"), pal.running_green)
+                        }
+                    };
+                    let hint = if status == SyncStatus::Off {
+                        "Click to choose a sync folder in Settings"
+                    } else {
+                        "Click to sync now"
+                    };
+                    if ghost_button(ui, &label, Some(dot), pal)
+                        .on_hover_text(format!("{}\n{hint}", app.sync_status_text()))
                         .clicked()
                     {
-                        app.open_settings_modal();
+                        if status == SyncStatus::Off {
+                            app.open_settings_modal();
+                        } else {
+                            app.sync_now();
+                        }
                     }
 
                     let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 18.0), Sense::hover());
@@ -338,6 +356,7 @@ pub fn render_canvas_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                 };
                 let is_editing = app.editing_desc_card_id.as_deref() == Some(card.id.as_str());
                 let is_running = app.engine.is_card_running(&card.id);
+                let has_session = app.engine.active_timers.contains_key(&card.id);
                 let current_secs = app.engine.current_session_secs(&card.id, now);
                 let today_secs = app.engine.card_today_secs(&card.id, now);
                 let session_count = app.engine.card_today_session_count(&card.id, now);
@@ -374,6 +393,7 @@ pub fn render_canvas_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                     zoom,
                     &card,
                     is_running,
+                    has_session,
                     current_secs,
                     today_secs,
                     session_count,
@@ -472,6 +492,7 @@ pub fn render_canvas_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
             for act in actions {
                 match act {
                     CardAction::ToggleTimer(id) => app.toggle_card_timer(&id),
+                    CardAction::StopTimer(id) => app.stop_card_timer(&id),
                     CardAction::SelectCard(id, additive) => {
                         if additive {
                             if !app.selected_cards.remove(&id) {
@@ -586,6 +607,7 @@ fn render_sticky_card(
     zoom: f32,
     card: &ProjectCard,
     is_running: bool,
+    has_session: bool,
     current_secs: u64,
     today_secs: u64,
     session_count: usize,
@@ -601,10 +623,19 @@ fn render_sticky_card(
     selection_n: usize,
 ) {
     let z = zoom;
-    let accent = parse_hex_color(&card.color_hex);
-    let hovered_card = ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos().is_some_and(|p| card_rect.contains(p)));
+    // Running on another Mac: read-only here, so the box is drawn grey and
+    // doesn't light up under the pointer.
+    let locked = remote_device.is_some() && !is_running;
+    let accent = if locked {
+        pal.border_strong
+    } else {
+        parse_hex_color(&card.color_hex)
+    };
+    let title_color = if locked { pal.text_muted } else { pal.text_primary };
+    let hovered_card = !locked
+        && ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos().is_some_and(|p| card_rect.contains(p)));
 
     let card_radius = CornerRadius::same((14.0 * z).clamp(6.0, 24.0) as u8);
     let painter = ui.painter_at(canvas_rect);
@@ -745,24 +776,41 @@ fn render_sticky_card(
         }
     }
 
-    // Accent dot ties the card to its client color
+    // Before the title: the box icon when one is set, otherwise an accent dot
+    // tying the card to its client color.
     let dot_c = Pos2::new(header_rect.min.x + 4.5 * z, header_rect.min.y + 10.5 * z);
-    painter.circle_filled(dot_c, 4.5 * z, accent);
+    let icon_side = 20.0 * z;
+    let icon_slot = Rect::from_min_size(
+        Pos2::new(header_rect.min.x, dot_c.y - icon_side * 0.5),
+        Vec2::splat(icon_side),
+    );
+    let icon_tint = if locked {
+        Color32::from_white_alpha(110)
+    } else {
+        Color32::WHITE
+    };
+    let has_icon = card
+        .icon
+        .as_deref()
+        .is_some_and(|b64| crate::icon::paint_icon(&child, b64, icon_slot, icon_tint));
+    if !has_icon {
+        painter.circle_filled(dot_c, 4.5 * z, accent);
+    }
 
-    let text_x = header_rect.min.x + 17.0 * z;
+    let text_x = header_rect.min.x + if has_icon { 27.0 * z } else { 17.0 * z };
     let title_max_w = (grab_rect.max.x - text_x - 2.0 * z).max(20.0);
     let title_galley = clamped_galley(
         &painter,
         &card.title,
         FontId::new((15.5 * z).clamp(8.0, 30.0), bold()),
-        pal.text_primary,
+        title_color,
         title_max_w,
         1,
     );
     painter.galley(
         Pos2::new(text_x, dot_c.y - title_galley.size().y * 0.5),
         title_galley,
-        pal.text_primary,
+        title_color,
     );
 
     let sub_text = if card.billable {
@@ -867,13 +915,39 @@ fn render_sticky_card(
     let timer_h = 72.0 * z;
     let (timer_rect, timer_resp) =
         child.allocate_exact_size(Vec2::new(inner_rect.width(), timer_h), Sense::click());
-    let timer_hovered = timer_resp.hovered() && !space_held;
-    if timer_hovered {
+    // Stop sits on top of the pad's right end, only while a session is open
+    let stop_size = 30.0 * z;
+    let stop_rect = Rect::from_center_size(
+        Pos2::new(
+            timer_rect.max.x - 12.0 * z - stop_size * 0.5,
+            timer_rect.center().y,
+        ),
+        Vec2::splat(stop_size),
+    );
+    let stop_resp = has_session.then(|| {
+        child
+            .interact(stop_rect, Id::new(("card_stop", &card.id)), Sense::click())
+            .on_hover_text("Stop: save this session to history and reset the timer")
+    });
+    let stop_hovered = stop_resp.as_ref().is_some_and(|r| r.hovered()) && !space_held;
+    let stop_clicked = stop_resp.as_ref().is_some_and(|r| r.clicked()) && !space_held;
+
+    let timer_hovered = timer_resp.hovered() && !space_held && !locked && !stop_hovered;
+    if timer_hovered || stop_hovered {
         child.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    // A double-click counts once, so it can't start-then-immediately-pause
-    if timer_resp.clicked() && !timer_resp.double_clicked() && !space_held {
+    if stop_clicked {
+        actions.push(CardAction::StopTimer(card.id.clone()));
+    } else if timer_resp.clicked() && !timer_resp.double_clicked() && !space_held {
+        // A double-click counts once, so it can't start-then-immediately-pause.
+        // A locked box still takes the click, to say why nothing happens.
         actions.push(CardAction::ToggleTimer(card.id.clone()));
+    }
+    if let (true, Some(dev)) = (locked, remote_device) {
+        timer_resp.on_hover_text(format!(
+            "Locked: this box's timer is running on {dev}. It unlocks when that timer \
+             stops, or after 5 minutes without an update from that Mac."
+        ));
     }
 
     let pad_radius = CornerRadius::same((11.0 * z).clamp(4.0, 20.0) as u8);
@@ -928,7 +1002,9 @@ fn render_sticky_card(
 
     // Digits + state hint
     let digits_x = circle_center.x + circle_r + 14.0 * z;
-    let digits_color = if is_running || timer_hovered || current_secs > 0 {
+    let digits_color = if locked {
+        pal.text_muted
+    } else if is_running || timer_hovered || current_secs > 0 {
         pal.text_primary
     } else {
         pal.text_muted
@@ -941,29 +1017,67 @@ fn render_sticky_card(
         digits_color,
     );
 
-    let (hint_text, hint_color) = if is_running {
+    let (hint_text, hint_color) = if stop_hovered {
+        ("Click to stop and log".to_string(), pal.text_secondary)
+    } else if is_running {
         if timer_hovered {
-            ("Click to pause", pal.text_secondary)
+            ("Click to pause".to_string(), pal.text_secondary)
         } else {
-            ("Recording", pal.running_green)
+            ("Recording".to_string(), pal.running_green)
         }
+    } else if let Some(dev) = remote_device {
+        // Its timer is running on another Mac: read-only here until that stops
+        (format!("Locked · {dev}"), pal.warning)
     } else if timer_hovered {
         (
-            if current_secs > 0 { "Click to resume" } else { "Click to start" },
+            if current_secs > 0 { "Click to resume" } else { "Click to start" }.to_string(),
             pal.running_green,
         )
     } else if current_secs > 0 {
-        ("Paused", pal.warning)
+        ("Paused".to_string(), pal.warning)
     } else {
-        ("Ready", pal.text_muted)
+        ("Ready".to_string(), pal.text_muted)
     };
-    painter.text(
-        Pos2::new(digits_x + 1.0 * z, timer_rect.center().y + 15.0 * z),
-        egui::Align2::LEFT_CENTER,
-        hint_text,
+    // Clamped so a long Mac name ends in "…" instead of running off the pad
+    let hint_right = if has_session {
+        stop_rect.min.x - 6.0 * z
+    } else {
+        timer_rect.max.x - 10.0 * z
+    };
+    let hint_galley = clamped_galley(
+        &painter,
+        &hint_text,
         FontId::proportional((12.0 * z).clamp(7.5, 22.0)),
         hint_color,
+        (hint_right - digits_x - 1.0 * z).max(20.0),
+        1,
     );
+    painter.galley(
+        Pos2::new(
+            digits_x + 1.0 * z,
+            timer_rect.center().y + 15.0 * z - hint_galley.size().y * 0.5,
+        ),
+        hint_galley,
+        hint_color,
+    );
+
+    if has_session {
+        let stop_radius = CornerRadius::same((8.0 * z).clamp(3.0, 14.0) as u8);
+        let (stop_fill, stop_icon) = if stop_hovered {
+            (pal.danger, Color32::WHITE)
+        } else {
+            (
+                mix_color(pal.card_fill(accent), pal.text_primary, if pal.is_dark { 0.14 } else { 0.10 }),
+                pal.text_secondary,
+            )
+        };
+        painter.rect_filled(stop_rect, stop_radius, stop_fill);
+        painter.rect_filled(
+            Rect::from_center_size(stop_rect.center(), Vec2::splat(10.0 * z)),
+            CornerRadius::same((2.0 * z).clamp(1.0, 4.0) as u8),
+            stop_icon,
+        );
+    }
 
     // ---- 3. WORK DESCRIPTION (inline edit + task-switch auto-split) ----
     let small_btn_font = (12.0 * z).clamp(9.0, 16.0);
@@ -1089,7 +1203,7 @@ fn render_sticky_card(
         let desc_h = 56.0 * z;
         let (desc_rect, desc_resp) =
             child.allocate_exact_size(Vec2::new(inner_rect.width(), desc_h), Sense::click());
-        let desc_hov = desc_resp.hovered() && !space_held;
+        let desc_hov = desc_resp.hovered() && !space_held && !locked;
         if desc_hov {
             child.ctx().set_cursor_icon(CursorIcon::Text);
         }
@@ -1117,7 +1231,7 @@ fn render_sticky_card(
         } else {
             card.current_desc.as_str()
         };
-        let desc_color = if empty {
+        let desc_color = if empty || locked {
             pal.text_muted
         } else {
             pal.text_secondary
@@ -1168,16 +1282,6 @@ fn render_sticky_card(
         FontId::monospace((12.5 * z).clamp(7.5, 22.0)),
         pal.text_secondary,
     );
-    if let Some(dev) = remote_device {
-        painter.text(
-            Pos2::new(value_rect.max.x + 8.0 * z, footer_rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            format!("· on {dev}"),
-            label_font.clone(),
-            pal.warning,
-        );
-    }
-
     let sess_label = if session_count == 1 {
         "1 session  ›".to_string()
     } else {
@@ -1198,17 +1302,39 @@ fn render_sticky_card(
     if sess_resp.clicked() && !space_held {
         actions.push(CardAction::OpenHistory(card.id.clone()));
     }
-    painter.text(
+    let sess_label_rect = painter.text(
         Pos2::new(sess_rect.max.x, sess_rect.center().y),
         egui::Align2::RIGHT_CENTER,
         sess_label,
-        label_font,
+        label_font.clone(),
         if sess_resp.hovered() {
             pal.primary
         } else {
             pal.text_muted
         },
     );
+
+    // Which Mac it's running on, in whatever room is left before the sessions
+    // link. A locked box already says so in the timer pad.
+    if let (false, Some(dev)) = (locked, remote_device) {
+        let dev_x = value_rect.max.x + 8.0 * z;
+        let room = sess_label_rect.min.x - 8.0 * z - dev_x;
+        if room > 40.0 * z {
+            let dev_galley = clamped_galley(
+                &painter,
+                &format!("· on {dev}"),
+                label_font,
+                pal.warning,
+                room,
+                1,
+            );
+            painter.galley(
+                Pos2::new(dev_x, footer_rect.center().y - dev_galley.size().y * 0.5),
+                dev_galley,
+                pal.warning,
+            );
+        }
+    }
 }
 
 /// Full-width, left-aligned popup menu row with a quiet hover fill.
