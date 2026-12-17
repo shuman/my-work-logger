@@ -4,7 +4,7 @@
 
 # My Work Logger
 
-A fast, lightweight, open-source visual time tracker written in **100% Pure Rust** (`eframe` / `egui` on Metal) for freelancers and developers managing multiple clients and projects.
+A fast, lightweight, open-source visual time tracker written in **100% Pure Rust** (`eframe` / `egui` on Metal) for freelancers and developers managing multiple clients and projects, with billing reports and client-ready **PDF invoices** built from your tracked time.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 ![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
@@ -22,6 +22,10 @@ A fast, lightweight, open-source visual time tracker written in **100% Pure Rust
 | **Memo summary (invoice-ready)** | **Session history drawer** |
 | <img src="docs/screenshots/memo-summary.jpg" alt="Memo summary grouped by client and project" /> | <img src="docs/screenshots/history.jpg" alt="Per-box session history and manual entry" /> |
 
+<img src="docs/screenshots/invoice.jpg" alt="An invoice built from tracked time: one row per day and task, every text editable in place" width="100%" />
+
+<sub><b>Invoice</b>: one row per day and task, built from your time log; click any text to change it, then export a PDF.</sub>
+
 <sub>All names and numbers in the screenshots are fictional demo data from <code>scripts/seed-demo.py</code>.</sub>
 
 ## Why My Work Logger?
@@ -37,7 +41,7 @@ A fast, lightweight, open-source visual time tracker written in **100% Pure Rust
 - **Memos for invoicing:** Each session carries a memo (what you worked on). While typing a memo, the box's recent memos are offered so the same task keeps the same wording.
 - **Accurate Billing Reports:** Filter by date range, client group, or billable/learning status; roll up multiple boards under one client; apply **Exact / 15 min / 30 min** rounding; edit sessions inline (memo, duration and day) or add manual entries for today or any earlier day (durations like `90`, `2h`, `120m`, `1h 30m`, `1:30`; a bare number is minutes); and export clean **CSV** files.
 - **Memo Summary:** Switch the report to *Memo summary* to see each client → project → memo added up ("Review PR ×30 · 12.5h · $312.50"), and export exactly that as an invoice-ready CSV. Memos match regardless of capitals, extra spaces or a trailing full stop.
-- **Invoices:** Pick a client and a period and get an invoice with one row per day and task: date, ticket, what was done, hours. Click any text to change it, mark it **sent** to lock it, export a **PDF** or CSV, and keep every past invoice in one list (see [Invoices](#invoices)).
+- **Invoices:** Pick a client and a period and get an invoice with one row per day and task: date, ticket, what was done, hours. Click any text to change it (dates come with a calendar), mark it **sent** to lock it, export a **PDF** or CSV, and keep every past invoice in one list (see [Invoices](#invoices)).
 
 ---
 
