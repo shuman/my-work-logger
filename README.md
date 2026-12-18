@@ -4,7 +4,7 @@
 
 # My Work Logger
 
-A fast, lightweight, open-source visual time tracker written in **100% Pure Rust** (`eframe` / `egui` on Metal) for freelancers and developers managing multiple clients and projects.
+A fast, lightweight, open-source visual time tracker written in **100% Pure Rust** (`eframe` / `egui` on Metal) for freelancers and developers managing multiple clients and projects, with billing reports and client-ready **PDF invoices** built from your tracked time.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 ![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
@@ -22,6 +22,10 @@ A fast, lightweight, open-source visual time tracker written in **100% Pure Rust
 | **Memo summary (invoice-ready)** | **Session history drawer** |
 | <img src="docs/screenshots/memo-summary.jpg" alt="Memo summary grouped by client and project" /> | <img src="docs/screenshots/history.jpg" alt="Per-box session history and manual entry" /> |
 
+<img src="docs/screenshots/invoice.jpg" alt="An invoice built from tracked time: one row per day and task, every text editable in place" width="100%" />
+
+<sub><b>Invoice</b>: one row per day and task, built from your time log; click any text to change it, then export a PDF.</sub>
+
 <sub>All names and numbers in the screenshots are fictional demo data from <code>scripts/seed-demo.py</code>.</sub>
 
 ## Why My Work Logger?
@@ -31,11 +35,13 @@ A fast, lightweight, open-source visual time tracker written in **100% Pure Rust
 - **Task Switching = Auto Session Split:** Click any card's description, write your next task, and press `Cmd+Enter` (**New session**)—your current session logs automatically and a new one begins at `00:00:00`. Need to fix a spelling mistake? Click **Fix typo** without splitting.
 - **Lightweight & Fast:** Single native Rust binary, zero Electron/webview bloat, **0% CPU when paused**, reactive **1 FPS** redraws while timers tick, and silky-smooth panning/zooming via `Cmd+Tab`.
 - **Local-First, Cloud-Sync-Safe (Dropbox / Google Drive / iCloud Drive):** Your data lives on your Mac and the app works the same offline. To share it between computers, pick any synced folder: each Mac publishes its own append-only **per-device monthly `.jsonl` logs** there and picks up the others', so multiple computers merge cleanly with no conflicts and **zero SQLite corruption**.
-- **Backups You Can Restore:** A full backup (boxes, notes, every time entry) is kept automatically each day for 30 days, and **Export Backup / Restore** in Settings saves or merges one file by hand. Restoring only adds what's missing; it never removes or overwrites.
-- **Crash & Sleep Resilient:** Running sessions are written to the permanent session log every 5 minutes and whenever you pause or quit, plus a 60-second heartbeat. After a crash, shutdown or sleep, at most a few minutes are missing, and reopening lets you **Keep**, **Trim & Run**, or **Trim & Pause** the away gap. A session paused on one day and resumed on another is split, so each day's time stays on its day.
+- **Backups You Can Restore:** A full backup (boxes, notes, invoices, every time entry) is kept automatically each day for 30 days, and **Export Backup / Restore** in Settings saves or merges one file by hand. Restoring only adds what's missing; it never removes or overwrites.
+- **Crash & Sleep Resilient:** Running sessions are written to the permanent session log every 5 minutes and whenever you pause or quit, plus a 60-second heartbeat. After a crash, shutdown or sleep, at most a few minutes are missing, and reopening lets you **Keep**, **Trim & Run**, or **Trim & Pause** the away gap.
+- **Every Day Keeps Its Own Hours:** A session belongs to the day it started, and a timer still running when the day ends is split right there, so late-night work never lands on the wrong date. You choose what a day is: your local clock or **UTC**, and the hour it starts (see [Days, dates and short sessions](#days-dates-and-short-sessions)).
 - **Memos for invoicing:** Each session carries a memo (what you worked on). While typing a memo, the box's recent memos are offered so the same task keeps the same wording.
-- **Accurate Billing Reports:** Filter by date range, client group, or billable/learning status; roll up multiple boards under one client; apply **Exact / 15 min / 30 min** rounding; edit sessions inline or add manual entries (durations like `90`, `2h`, `120m`, `1h 30m`, `1:30`; a bare number is minutes); and export clean **CSV** files.
+- **Accurate Billing Reports:** Filter by date range, client group, or billable/learning status; roll up multiple boards under one client; apply **Exact / 15 min / 30 min** rounding; edit sessions inline (memo, duration and day) or add manual entries for today or any earlier day (durations like `90`, `2h`, `120m`, `1h 30m`, `1:30`; a bare number is minutes); and export clean **CSV** files.
 - **Memo Summary:** Switch the report to *Memo summary* to see each client → project → memo added up ("Review PR ×30 · 12.5h · $312.50"), and export exactly that as an invoice-ready CSV. Memos match regardless of capitals, extra spaces or a trailing full stop.
+- **Invoices:** Pick a client and a period and get an invoice with one row per day and task: date, ticket, what was done, hours. Click any text to change it (dates come with a calendar), mark it **sent** to lock it, export a **PDF** or CSV, and keep every past invoice in one list (see [Invoices](#invoices)).
 
 ---
 
@@ -56,6 +62,39 @@ chmod +x scripts/bundle-macos.sh
 ./scripts/bundle-macos.sh --install
 ```
 This compiles an optimized release binary, generates a Retina `.icns` app icon, applies a local ad-hoc signature (`codesign --sign -`), and installs **My Work Logger.app** into `/Applications` so you can open it via Spotlight and switch effortlessly with `Cmd+Tab`.
+
+---
+
+## Invoices
+
+The **Invoices** tab turns tracked time into something you can send to a client.
+
+1. Click **New invoice** (or **Create invoice** on the Report tab), pick the client and the period. Half months and whole months are one click; any two dates work.
+2. The rows are filled in from your time log: **one row per day and task**. Sessions with the same memo on the same day are added up, and a ticket key in the memo (`OIP-16`, `YPI-14184`) gets its own Ticket column.
+3. **Click any text to change it**: number, issue date, From, Bill to, period, rate, any row's date, ticket, description or hours, and the notes. There is no edit form and nothing to save; hours take `1.5`, `1h 30m` or `1:30`; dates take `3 Dec` or `2026-12-03`, or pick the day from the calendar that opens under the field. **From** and **Bill to** take as many lines as you need (Enter starts a new one). Add rows of your own or remove rows with the ×. Rows stay in date order: one whose date you changed moves to its place a moment after you leave its fields, not while you are still typing in it.
+4. **Export PDF** (or CSV) and send it. Then **Mark as sent**.
+
+- **Draft → Sent → Paid.** A sent or paid invoice is **locked** so it stays exactly as the client received it. **Unlock** puts it back to draft. Only drafts can be deleted.
+- **No time is billed twice.** Time that is already on another invoice is left out of new ones (the dialog tells you how much), unless you tick the box to include it. Deleting a draft frees its time again.
+- **Unfinished timers wait.** A session whose timer is still running or paused isn't put on an invoice, because it can still grow. The dialog shows how much is waiting; finish the timer and it can be billed.
+- **Rounding** is per row: exact, or to the nearest 0.25 h, 0.5 h or 1 h. Changing it later re-rounds the rows that came from tracked time and leaves hours you typed alone.
+- **Rebuild from log** refills a draft's tracked rows for its period (after you fixed a session, say). Rows you added by hand are kept.
+- **One rate per invoice.** It starts as the rate most of the time was tracked at; if the client's boxes use different rates the dialog says so, and you can change the rate or the hours on the invoice.
+- A new invoice is numbered `INV-2026-001`, `INV-2026-002`, … with the count starting again each year. Type a number in your own style and the next invoice continues that instead (`YPI-0041` → `YPI-0042`). It also copies **From** and the notes from your last invoice, and **Bill to** from that client's last one.
+- Invoices sync between your Macs and are part of every backup, like boxes and notes.
+- The PDF uses the standard Helvetica fonts, so it covers Western European text; other scripts and symbols such as `৳` are replaced (`৳` becomes `Tk`).
+
+## Days, Dates and Short Sessions
+
+**Settings → Days & Sessions** decides which day your time counts on, everywhere: "Today", reports, CSV exports and invoices.
+
+- **Count days in: Local time or UTC.** With UTC a day runs from 00:00 to 00:00 UTC, whatever your own clock says (06:00 to 06:00 in Bangladesh, for example). Settings shows the hours on this Mac's clock.
+- **A day starts at:** midnight by default, or any hour up to 10:00 AM if you often work past midnight and want that to stay on the same day.
+- **A session belongs to the day it started.** A timer that is still running when the day ends is split at that moment: the part before stays on the old day and the timer carries on as a new session on the new day. Nothing is lost and no day gets hours from another one.
+- **Shortest session** (10 minutes by default, 0 turns it off): tracked sessions shorter than this, such as a timer started by accident, aren't counted anywhere. They stay in the log, so lowering the setting brings them back. Manual entries always count.
+- A wrong day can be fixed by hand: editing a session (Report tab or a box's history) lets you move it to another day, and manual entries can be added for any earlier day.
+
+These settings are per Mac. If you use two Macs, set them the same way on both and update the app on both: older versions don't know about invoices or moved days.
 
 ---
 
@@ -82,7 +121,7 @@ Every file in the sync folder has **exactly one writer**: each Mac only ever app
 ```text
 <your-sync-folder>/                  (internal storage has the same layout)
 ├── ops/2026-12/
-│   ├── macbook-pro-a1b2c3.jsonl     # Box & note changes made on Mac A (append-only)
+│   ├── macbook-pro-a1b2c3.jsonl     # Box, note & invoice changes made on Mac A (append-only)
 │   └── imac-d4e5f6.jsonl            # ...and on Mac B
 ├── sessions/2026-12/
 │   ├── macbook-pro-a1b2c3.jsonl     # Time sessions from Mac A (append-only)

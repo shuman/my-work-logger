@@ -296,11 +296,73 @@ pub fn apply_egui_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, pal.primary);
     visuals.widgets.open.corner_radius = radius;
 
+    // Every button shows the hand, so it reads as something to click
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+
     style.visuals = visuals;
     ctx.set_style(style);
 }
 
 /// Paints a crisp vector "X" icon (avoids missing Unicode glyphs in embedded fonts).
+/// Feedback for something clickable that has its own fill colour. egui only
+/// restyles buttons that use the theme's fill, so these get a light veil while
+/// pointed at and a different one while pressed.
+pub trait HoverFx: Sized {
+    fn hover_fx(self, ui: &egui::Ui, radius: u8) -> Self;
+}
+
+impl HoverFx for egui::Response {
+    fn hover_fx(self, ui: &egui::Ui, radius: u8) -> Self {
+        if self.enabled() && self.hovered() && ui.is_rect_visible(self.rect) {
+            let pressed = self.is_pointer_button_down_on();
+            let veil = if ui.visuals().dark_mode {
+                // Not `from_white_alpha`: that takes a linear alpha and comes out
+                // several times brighter than the same number does for black
+                Color32::WHITE.gamma_multiply(if pressed { 0.05 } else { 0.11 })
+            } else {
+                Color32::from_black_alpha(if pressed { 42 } else { 22 })
+            };
+            ui.painter()
+                .rect_filled(self.rect, CornerRadius::same(radius), veil);
+        }
+        self
+    }
+}
+
+/// A button with [`HoverFx`] built in. Made with [`ButtonFx::fx`].
+pub struct FxButton<'a> {
+    button: egui::Button<'a>,
+    radius: u8,
+}
+
+impl FxButton<'_> {
+    pub fn fill(mut self, fill: Color32) -> Self {
+        self.button = self.button.fill(fill);
+        self
+    }
+}
+
+impl egui::Widget for FxButton<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let radius = self.radius;
+        ui.add(self.button).hover_fx(ui, radius)
+    }
+}
+
+pub trait ButtonFx<'a> {
+    /// Ends a button's builder chain: `radius` is its corner radius.
+    fn fx(self, radius: u8) -> FxButton<'a>;
+}
+
+impl<'a> ButtonFx<'a> for egui::Button<'a> {
+    fn fx(self, radius: u8) -> FxButton<'a> {
+        FxButton {
+            button: self,
+            radius,
+        }
+    }
+}
+
 pub fn paint_x_icon(painter: &egui::Painter, center: Pos2, half_size: f32, stroke: Stroke) {
     painter.line_segment(
         [
@@ -486,4 +548,42 @@ pub fn duration_field(ui: &mut egui::Ui, text: &mut String, width: f32, pal: Pal
         ),
     };
     mins
+}
+
+/// Text box for a day ("3 Dec", "Dec 3", "2026-12-03"), with how it was read shown
+/// beside it. `Ok(None)` when left empty (shown as `empty_hint`), `Err` when the
+/// text isn't a date.
+pub fn date_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    width: f32,
+    today: chrono::NaiveDate,
+    empty_hint: &str,
+    pal: Palette,
+) -> Result<Option<chrono::NaiveDate>, ()> {
+    ui.add_sized(
+        egui::Vec2::new(width, 32.0),
+        egui::TextEdit::singleline(text)
+            .hint_text(empty_hint)
+            .margin(egui::Vec2::new(8.0, 7.0))
+            .font(egui::FontId::proportional(13.5)),
+    )
+    .on_hover_text("A day, typed any way: 3 Dec, Dec 3, 2026-12-03, 3/12/2026");
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match crate::model::parse_date_loose(text, today) {
+        Some(d) => {
+            ui.label(
+                egui::RichText::new(format!("= {}", d.format("%a, %b %-d")))
+                    .size(12.5)
+                    .color(pal.text_secondary),
+            );
+            Ok(Some(d))
+        }
+        None => {
+            ui.label(egui::RichText::new("?").size(12.5).color(pal.danger));
+            Err(())
+        }
+    }
 }

@@ -1,6 +1,6 @@
 use crate::app::{ActiveView, WorkLoggerApp};
 use crate::model::format_hms;
-use crate::ui::theme::{bold, mix_color, Palette};
+use crate::ui::theme::{bold, mix_color, ButtonFx, Palette};
 use chrono::Utc;
 use eframe::egui::{self, CornerRadius, FontId, RichText, Stroke, Vec2};
 
@@ -35,6 +35,11 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
             }
             let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            // A narrow window drops what matters least, so nothing overlaps:
+            // first the app name, then the "Today" caption and some tab padding
+            let window_w = ctx.screen_rect().width();
+            let show_name = window_w >= 1110.0;
+            let compact = window_w < 990.0;
             // Hairline bottom divider
             ui.painter().hline(
                 ctx.screen_rect().x_range(),
@@ -54,14 +59,15 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                 let (icon_rect, _) =
                     ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
                 paint_brand_mark(ui.painter(), icon_rect, pal);
-                ui.label(
-                    RichText::new("My Work Logger")
-                        .size(15.0)
-                        .family(bold())
-                        .color(pal.text_primary),
-                );
-
-                ui.add_space(6.0);
+                if show_name {
+                    ui.label(
+                        RichText::new("My Work Logger")
+                            .size(15.0)
+                            .family(bold())
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(6.0);
+                }
 
                 // ---- Live status pill (+ Pause all) ----
                 let status_color = if running_count > 0 {
@@ -109,7 +115,8 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                             .fill(pal.bg_surface)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(99))
-                            .min_size(Vec2::new(0.0, 22.0));
+                            .min_size(Vec2::new(0.0, 22.0))
+                            .fx(99);
                             if ui.add(pause_btn).clicked() {
                                 app.pause_all_timers();
                             }
@@ -120,9 +127,10 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                 let left_end = ui.cursor().min.x;
 
                 // ---- Center segmented switcher (truly centered in the window) ----
-                let seg_size = Vec2::new(296.0, 34.0);
+                let tab_w = if compact { 70.0 } else { 81.0 };
+                let seg_size = Vec2::new(tab_w * 4.0 + 12.0, 34.0);
                 let mut seg_center = panel_rect.center();
-                let min_center_x = left_end + 16.0 + seg_size.x * 0.5;
+                let min_center_x = left_end + if compact { 8.0 } else { 16.0 } + seg_size.x * 0.5;
                 if seg_center.x < min_center_x {
                     seg_center.x = min_center_x;
                 }
@@ -139,6 +147,7 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                                     ui,
                                     "Canvas",
                                     app.active_view == ActiveView::Canvas,
+                                    tab_w,
                                     pal,
                                     || app.active_view = ActiveView::Canvas,
                                 );
@@ -146,6 +155,7 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                                     ui,
                                     "Notes",
                                     app.active_view == ActiveView::Notes,
+                                    tab_w,
                                     pal,
                                     || app.active_view = ActiveView::Notes,
                                 );
@@ -153,8 +163,17 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                                     ui,
                                     "Report",
                                     app.active_view == ActiveView::Report,
+                                    tab_w,
                                     pal,
                                     || app.active_view = ActiveView::Report,
+                                );
+                                tab_button(
+                                    ui,
+                                    "Invoices",
+                                    app.active_view == ActiveView::Invoices,
+                                    tab_w,
+                                    pal,
+                                    || app.active_view = ActiveView::Invoices,
                                 );
                             });
                         });
@@ -168,8 +187,15 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                     }
 
                     let on_notes = app.active_view == ActiveView::Notes;
+                    let on_invoices = app.active_view == ActiveView::Invoices;
                     let add_btn = egui::Button::new(
-                        RichText::new(if on_notes { "+  New note" } else { "+  New client" })
+                        RichText::new(if on_notes {
+                            "+  New note"
+                        } else if on_invoices {
+                            "+  New invoice"
+                        } else {
+                            "+  New client"
+                        })
                             .size(13.0)
                             .family(bold())
                             .color(pal.primary_text),
@@ -177,23 +203,32 @@ pub fn render_header(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
                     .fill(pal.primary)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(0.0, 32.0));
+                    .min_size(Vec2::new(0.0, 32.0))
+                    .fx(8);
                     let add_resp = ui.add(add_btn);
                     if on_notes {
                         if add_resp.on_hover_text("Add a sticky note (N)").clicked() {
                             app.quick_add_note();
                         }
+                    } else if on_invoices {
+                        if add_resp.clicked() {
+                            app.open_new_invoice(None, None);
+                        }
                     } else if add_resp.clicked() {
                         app.open_new_client_modal();
                     }
 
-                    ui.add_space(12.0);
-                    ui.label(
+                    ui.add_space(if compact { 4.0 } else { 12.0 });
+                    let total = ui.label(
                         RichText::new(format_hms(today_secs))
                             .font(FontId::monospace(17.0))
                             .color(pal.text_primary),
                     );
-                    ui.label(RichText::new("Today").size(12.5).color(pal.text_muted));
+                    if compact {
+                        total.on_hover_text("Tracked today");
+                    } else {
+                        ui.label(RichText::new("Today").size(12.5).color(pal.text_muted));
+                    }
                 });
             });
         });
@@ -294,6 +329,7 @@ fn tab_button(
     ui: &mut egui::Ui,
     label: &str,
     selected: bool,
+    min_width: f32,
     pal: Palette,
     on_click: impl FnOnce(),
 ) {
@@ -316,7 +352,8 @@ fn tab_button(
     .fill(fill)
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(7))
-    .min_size(Vec2::new(94.0, 28.0));
+    .min_size(Vec2::new(min_width, 28.0))
+    .fx(7);
     let resp = ui.add(btn);
     if resp.hovered() && !selected {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

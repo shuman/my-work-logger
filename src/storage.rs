@@ -18,10 +18,10 @@
 //! newline has arrived, and nothing is ever removed: state only grows from ops.
 
 use crate::model::{
-    ActiveTimerState, DeviceActiveFile, LocalConfig, NotesData, ProjectCard, RoundingRule,
-    SessionEvent, StickyNote, ThemeMode, WorkspaceData,
+    ActiveTimerState, DeviceActiveFile, Invoice, LocalConfig, NotesData, ProjectCard,
+    RoundingRule, SessionEvent, StickyNote, ThemeMode, WorkspaceData,
 };
-use crate::sync::{Op, Replica, KIND_CARD, KIND_META, KIND_NOTE, META_LEGACY_IMPORT};
+use crate::sync::{Op, Replica, KIND_CARD, KIND_INVOICE, KIND_META, KIND_NOTE, META_LEGACY_IMPORT};
 use chrono::{DateTime, Duration, Utc};
 use directories::ProjectDirs;
 use notify_debouncer_mini::{
@@ -172,6 +172,10 @@ pub fn load_or_create_local_config() -> LocalConfig {
         notes_zoom: 1.0,
         dock_badge: true,
         machine_id: hardware_uuid().unwrap_or_default(),
+        min_session_mins: crate::model::default_min_session_mins(),
+        day_zone: Default::default(),
+        day_start_hour: 0,
+        invoice_rounding: Default::default(),
     };
     let _ = save_local_config(&cfg);
     cfg
@@ -422,6 +426,10 @@ impl StorageManager {
         self.state().replica.notes()
     }
 
+    pub fn invoices(&self) -> Vec<Invoice> {
+        self.state().replica.invoices()
+    }
+
     pub fn has_any_cards(&self) -> bool {
         self.state().replica.has_kind(KIND_CARD)
     }
@@ -443,6 +451,22 @@ impl StorageManager {
     pub fn commit_notes(&self, local: &[StickyNote]) -> io::Result<()> {
         let mut st = self.state();
         let ops = st.replica.diff(KIND_NOTE, local, |n| n.id.as_str());
+        self.append_ops(&mut st, &ops)
+    }
+
+    pub fn commit_invoices(&self, local: &[Invoice]) -> io::Result<()> {
+        let mut st = self.state();
+        let ops = st.replica.diff(KIND_INVOICE, local, |i| i.id.as_str());
+        self.append_ops(&mut st, &ops)
+    }
+
+    /// Explicitly deletes invoices (only drafts are ever deleted).
+    pub fn delete_invoices(&self, ids: &[String]) -> io::Result<()> {
+        let mut st = self.state();
+        let ops: Vec<Op> = ids
+            .iter()
+            .map(|id| st.replica.delete_op(KIND_INVOICE, id))
+            .collect();
         self.append_ops(&mut st, &ops)
     }
 
@@ -958,6 +982,7 @@ pub(crate) mod tests {
             device_id: device.into(),
             updated_at: now,
             deleted: false,
+            continued: false,
         })
     }
 
@@ -1158,6 +1183,7 @@ pub(crate) mod tests {
                     last_heartbeat: now,
                     logged_secs: 0,
                     logged_desc: String::new(),
+                    continued: false,
                 }],
             };
             let path = dir.path().join(ACTIVE_DIR).join("imac.json");

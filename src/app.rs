@@ -1,8 +1,8 @@
 use crate::engine::{ArrangeOp, WorkEngine};
 use crate::notes::NoteBoard;
 use crate::model::{
-    format_hms, BillableFilter, DateRangePreset, LocalConfig, RecoveryAction, RecoveryItem,
-    RoundingRule,
+    format_hms, BillableFilter, DateRangePreset, HoursRounding, Invoice, InvoiceStatus,
+    LocalConfig, RecoveryAction, RecoveryItem, RoundingRule,
 };
 use crate::mirror::{Mirror, Outcome};
 use crate::storage::{load_or_create_local_config, save_local_config, Downloads, StorageManager};
@@ -11,6 +11,7 @@ use crate::ui::canvas::{
 };
 use crate::ui::header::render_header;
 use crate::ui::history_drawer::render_history_drawer;
+use crate::ui::invoices::render_invoices_view;
 use crate::ui::modals::render_modals;
 use crate::ui::notes_board::render_notes_view;
 use crate::ui::report::render_report_view;
@@ -20,7 +21,7 @@ const BACKUP_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How often open sessions' time is written to the permanent session log.
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(5 * 60);
 use crate::ui::theme::{apply_egui_theme, install_fonts, Palette};
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use eframe::egui::{self, CornerRadius, Id, Pos2, Rect, RichText, Stroke, Vec2};
 use notify_debouncer_mini::{notify::RecommendedWatcher, Debouncer};
 use std::path::PathBuf;
@@ -32,6 +33,27 @@ pub enum ActiveView {
     Canvas,
     Notes,
     Report,
+    Invoices,
+}
+
+/// What the "New invoice" dialog holds while it's open.
+#[derive(Debug, Clone)]
+pub struct NewInvoiceDraft {
+    pub client: String,
+    /// Period, as typed
+    pub start: String,
+    pub end: String,
+    pub rounding: HoursRounding,
+    pub include_non_billable: bool,
+    /// Also bill time that another invoice already has
+    pub include_invoiced: bool,
+}
+
+/// An invoice action waiting for a yes or no.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InvoiceConfirm {
+    Delete(String),
+    Rebuild(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +178,10 @@ pub struct WorkLoggerApp {
     pub editing_session_id: Option<String>,
     pub editing_session_desc: String,
     pub editing_session_dur: String,
+    /// Day of the session being edited, as typed
+    pub editing_session_date: String,
+    /// Day typed for a manual entry; empty means today
+    pub manual_date_draft: String,
     /// Report shows memos added up per box instead of single sessions
     pub report_by_memo: bool,
 
@@ -222,6 +248,18 @@ pub struct WorkLoggerApp {
     pub last_notes_rect: Rect,
     pub pending_recoveries: Vec<RecoveryItem>,
 
+    // ---- Invoices ----
+    pub invoices: Vec<Invoice>,
+    /// Invoice open in the editor; `None` shows the list.
+    pub open_invoice_id: Option<String>,
+    /// Only list invoices with this status (None = all).
+    pub invoice_filter: Option<InvoiceStatus>,
+    /// Unsaved invoice edits; flushed about once a second while typing.
+    pub invoices_dirty: bool,
+    last_invoices_save: Instant,
+    pub new_invoice: Option<NewInvoiceDraft>,
+    pub invoice_confirm: Option<InvoiceConfirm>,
+
     // Toast notification
     toast: Option<(String, Instant)>,
     /// When the sync folder was last checked for changes from other Macs
@@ -275,6 +313,8 @@ impl WorkLoggerApp {
         }
 
         let mut engine = WorkEngine::new();
+        engine.day = config.day_rule();
+        engine.min_session_secs = config.min_session_mins * 60;
         engine.set_cards(storage.cards());
         // Sample boxes only on a brand-new, local-only install. With a sync folder the
         // other Mac's data may still be downloading; never seed junk into it.
@@ -285,6 +325,7 @@ impl WorkLoggerApp {
         engine.apply_events(storage.session_events());
 
         let notes = NoteBoard::new(storage.notes());
+        let invoices = storage.invoices();
         storage.backup_snapshot();
 
         if let Ok(active_list) = storage.load_local_active_timers() {
@@ -321,7 +362,7 @@ impl WorkLoggerApp {
             None => (None, None),
         };
 
-        let today = now.with_timezone(&Local).date_naive();
+        let today = engine.day_of(now);
         let today_str = today.format("%Y-%m-%d").to_string();
 
         Self {
@@ -349,6 +390,8 @@ impl WorkLoggerApp {
             editing_session_id: None,
             editing_session_desc: String::new(),
             editing_session_dur: String::new(),
+            editing_session_date: String::new(),
+            manual_date_draft: String::new(),
             report_by_memo: false,
             report_range: DateRangePreset::Today,
             report_custom_start: today,
@@ -390,6 +433,13 @@ impl WorkLoggerApp {
             notes_clipboard_text: String::new(),
             last_notes_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 720.0)),
             pending_recoveries,
+            invoices,
+            open_invoice_id: None,
+            invoice_filter: None,
+            invoices_dirty: false,
+            last_invoices_save: Instant::now(),
+            new_invoice: None,
+            invoice_confirm: None,
             toast: startup_notice.map(|m| (m, Instant::now())),
             // First pass right after startup
             last_sync_scan: Instant::now()
@@ -502,6 +552,273 @@ impl WorkLoggerApp {
         }
         self.notes_dirty = false;
         self.last_notes_save = Instant::now();
+    }
+
+    // ---------------------------------------------------------------- invoices
+
+    /// Records invoice changes in this Mac's sync log.
+    pub fn save_invoices(&mut self) {
+        if let Err(err) = self.storage.commit_invoices(&self.invoices) {
+            self.show_toast(format!("Couldn't save invoices: {err}"));
+        }
+        self.invoices_dirty = false;
+        self.last_invoices_save = Instant::now();
+    }
+
+    /// An invoice was edited: it's saved once typing pauses.
+    pub fn invoice_edited(&mut self) {
+        if !self.invoices_dirty {
+            self.last_invoices_save = Instant::now();
+        }
+        self.invoices_dirty = true;
+    }
+
+    pub fn invoice(&self, id: &str) -> Option<&Invoice> {
+        self.invoices.iter().find(|i| i.id == id)
+    }
+
+    /// Opens the "New invoice" dialog. Without a period it proposes the half
+    /// month that last ended (1–15, or 16–end), the usual billing rhythm.
+    pub fn open_new_invoice(&mut self, client: Option<String>, period: Option<(NaiveDate, NaiveDate)>) {
+        // So the dialog knows how much time is still on open timers
+        self.checkpoint_sessions();
+        let today = self.today();
+        let (start, end) = period.unwrap_or_else(|| {
+            if today.day() >= 16 {
+                (today.with_day(1).unwrap_or(today), today.with_day(15).unwrap_or(today))
+            } else {
+                let last_month_end = today.with_day(1).unwrap_or(today) - chrono::Duration::days(1);
+                (last_month_end.with_day(16).unwrap_or(last_month_end), last_month_end)
+            }
+        });
+        let clients = self.engine.unique_clients();
+        // The client billed last time, unless one was asked for
+        let client = client
+            .filter(|c| clients.contains(c))
+            .or_else(|| {
+                self.invoices
+                    .iter()
+                    .max_by_key(|i| i.created_at)
+                    .map(|i| i.client.clone())
+                    .filter(|c| clients.contains(c))
+            })
+            .or_else(|| {
+                self.engine
+                    .cards
+                    .iter()
+                    .find(|c| c.billable && !c.archived)
+                    .map(|c| c.client.clone())
+            })
+            .or_else(|| clients.first().cloned())
+            .unwrap_or_default();
+        self.new_invoice = Some(NewInvoiceDraft {
+            client,
+            start: start.format("%Y-%m-%d").to_string(),
+            end: end.format("%Y-%m-%d").to_string(),
+            rounding: self.config.invoice_rounding,
+            include_non_billable: false,
+            include_invoiced: false,
+        });
+    }
+
+    /// The rows the dialog's choices would give, with the period they cover.
+    pub fn preview_new_invoice(
+        &self,
+        draft: &NewInvoiceDraft,
+    ) -> Option<(NaiveDate, NaiveDate, crate::invoice::BuiltLines)> {
+        let today = self.today();
+        let start = crate::model::parse_date_loose(&draft.start, today)?;
+        let end = crate::model::parse_date_loose(&draft.end, today)?;
+        if end < start {
+            return None;
+        }
+        let taken: std::collections::HashSet<String> = if draft.include_invoiced {
+            Default::default()
+        } else {
+            crate::invoice::invoiced_sessions(&self.invoices, None)
+                .into_keys()
+                .collect()
+        };
+        let built = crate::invoice::build_lines(
+            &self.engine,
+            &crate::invoice::LineSource {
+                client: &draft.client,
+                start,
+                end,
+                rounding: draft.rounding,
+                include_non_billable: draft.include_non_billable,
+                skip: &taken,
+            },
+        );
+        Some((start, end, built))
+    }
+
+    /// Creates the invoice the dialog describes and opens it for editing.
+    pub fn create_invoice(&mut self) {
+        let Some(draft) = self.new_invoice.clone() else {
+            return;
+        };
+        // Time still on a running timer becomes part of the log first
+        self.checkpoint_sessions();
+        let Some((start, end, built)) = self.preview_new_invoice(&draft) else {
+            return;
+        };
+        // "From" and the notes carry over from the last invoice
+        let last = self.invoices.iter().max_by_key(|i| i.created_at);
+        let from = last.map(|i| i.from.clone()).unwrap_or_default();
+        let notes = last.map(|i| i.notes.clone()).unwrap_or_default();
+        let inv = crate::invoice::new_invoice(
+            &self.invoices,
+            &draft.client,
+            &from,
+            &notes,
+            &self.config.currency_symbol,
+            start,
+            end,
+            draft.rounding,
+            built,
+            self.today(),
+            Utc::now(),
+        );
+        if self.config.invoice_rounding != draft.rounding {
+            self.config.invoice_rounding = draft.rounding;
+            self.save_config();
+        }
+        self.show_toast(format!(
+            "Created {} with {} rows",
+            inv.number,
+            inv.lines.len()
+        ));
+        self.open_invoice_id = Some(inv.id.clone());
+        self.invoices.push(inv);
+        self.new_invoice = None;
+        self.active_view = ActiveView::Invoices;
+        self.save_invoices();
+    }
+
+    /// Draft → Sent → Paid. Sent and paid invoices are locked; setting one back
+    /// to draft unlocks it.
+    pub fn set_invoice_status(&mut self, id: &str, status: InvoiceStatus) {
+        let today = self.today();
+        let Some(inv) = self.invoices.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        inv.status = status;
+        match status {
+            InvoiceStatus::Draft => {}
+            InvoiceStatus::Sent => {
+                inv.sent_on = Some(today);
+                inv.paid_on = None;
+            }
+            InvoiceStatus::Paid => {
+                inv.sent_on = inv.sent_on.or(Some(today));
+                inv.paid_on = Some(today);
+            }
+        }
+        let number = inv.number.clone();
+        self.save_invoices();
+        self.show_toast(match status {
+            InvoiceStatus::Draft => format!("{number} unlocked for editing"),
+            InvoiceStatus::Sent => format!("{number} marked as sent and locked"),
+            InvoiceStatus::Paid => format!("{number} marked as paid"),
+        });
+    }
+
+    /// Deletes a draft. Sent and paid invoices are kept until unlocked.
+    pub fn delete_invoice(&mut self, id: &str) {
+        let Some(inv) = self.invoice(id).cloned() else {
+            return;
+        };
+        if inv.locked() {
+            self.show_toast("Unlock the invoice before deleting it");
+            return;
+        }
+        self.save_invoices();
+        if let Err(err) = self.storage.delete_invoices(&[id.to_string()]) {
+            self.show_toast(format!("Couldn't delete: {err}"));
+            return;
+        }
+        self.invoices.retain(|i| i.id != id);
+        if self.open_invoice_id.as_deref() == Some(id) {
+            self.open_invoice_id = None;
+        }
+        self.show_toast(format!("Deleted draft {}", inv.number));
+    }
+
+    /// Replaces a draft's rows with fresh ones from the log (same client, period
+    /// and rounding). Rows typed by hand are kept.
+    pub fn rebuild_invoice(&mut self, id: &str) {
+        self.checkpoint_sessions();
+        let Some(inv) = self.invoice(id).cloned() else {
+            return;
+        };
+        if inv.locked() {
+            return;
+        }
+        let taken: std::collections::HashSet<String> =
+            crate::invoice::invoiced_sessions(&self.invoices, Some(id))
+                .into_keys()
+                .collect();
+        let built = crate::invoice::build_lines(
+            &self.engine,
+            &crate::invoice::LineSource {
+                client: &inv.client,
+                start: inv.period_start,
+                end: inv.period_end,
+                rounding: inv.rounding,
+                include_non_billable: false,
+                skip: &taken,
+            },
+        );
+        let mut lines = built.lines;
+        lines.extend(inv.lines.iter().filter(|l| l.session_ids.is_empty()).cloned());
+        let count = lines.len();
+        if let Some(inv) = self.invoices.iter_mut().find(|i| i.id == id) {
+            inv.lines = lines;
+            crate::invoice::sort_lines(inv);
+        }
+        self.save_invoices();
+        self.show_toast(format!("Rebuilt from the log: {count} rows"));
+    }
+
+    pub fn export_invoice_pdf(&mut self, id: &str) {
+        let Some(inv) = self.invoice(id).cloned() else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.pdf", crate::invoice::file_stem(&inv)))
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, crate::pdf::invoice_pdf(&inv)) {
+            Ok(()) => self.show_toast(format!(
+                "Saved {}",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("PDF")
+            )),
+            Err(err) => self.show_toast(format!("Couldn't save the PDF: {err}")),
+        }
+    }
+
+    pub fn export_invoice_csv(&mut self, id: &str) {
+        let Some(inv) = self.invoice(id).cloned() else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.csv", crate::invoice::file_stem(&inv)))
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        match crate::export::export_invoice_csv(&path, &inv) {
+            Ok(()) => self.show_toast(format!(
+                "Saved {}",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("CSV")
+            )),
+            Err(err) => self.show_toast(format!("CSV export failed: {err}")),
+        }
     }
 
     /// Removes notes everywhere. Deleting is always explicit, never inferred.
@@ -742,6 +1059,7 @@ impl WorkLoggerApp {
     /// is waiting, so time the Mac was asleep or off is never logged unasked.
     pub fn checkpoint_sessions(&mut self) {
         self.last_checkpoint = Instant::now();
+        self.roll_over_days();
         if !self.pending_recoveries.is_empty() {
             return;
         }
@@ -755,6 +1073,48 @@ impl WorkLoggerApp {
             let _ = self.storage.append_session_event(ev);
         }
         self.save_active_timers();
+    }
+
+    /// Splits running sessions at the day boundary once they have run past it, so
+    /// each day's time is logged on its own day. Timers waiting on an
+    /// interrupted-timer prompt are settled by that prompt instead.
+    fn roll_over_days(&mut self) {
+        if self.engine.running_count() == 0 {
+            return;
+        }
+        let waiting: std::collections::HashSet<String> = self
+            .pending_recoveries
+            .iter()
+            .map(|i| i.card_id.clone())
+            .collect();
+        let Some(events) =
+            self.engine
+                .roll_over_days(&self.config.device_id, Utc::now(), &waiting)
+        else {
+            return;
+        };
+        for ev in &events {
+            let _ = self.storage.append_session_event(ev);
+        }
+        self.save_active_timers();
+    }
+
+    /// Takes the day rule and the minimum session length from the settings.
+    pub fn apply_time_rules(&mut self) {
+        self.engine.day = self.config.day_rule();
+        self.engine.min_session_secs = self.config.min_session_mins * 60;
+    }
+
+    /// Today, by the day rule in the settings.
+    pub fn today(&self) -> NaiveDate {
+        self.engine.day_of(Utc::now())
+    }
+
+    /// " · under 10 min, not counted" when a tracked session this short is left out.
+    fn too_short_note(&self, secs: u64, continued: bool) -> Option<String> {
+        let min = self.engine.min_session_secs;
+        (secs > 0 && secs < min && !continued)
+            .then(|| format!("under {} min, not counted", min / 60))
     }
 
     /// Name of the Mac whose running timer makes this box read-only here. A box
@@ -787,6 +1147,7 @@ impl WorkLoggerApp {
             }
         }
         self.last_toggle = Some((card_id.to_string(), Instant::now()));
+        self.roll_over_days();
         let now = Utc::now();
         if self.engine.resume_starts_new_day(card_id, now) {
             // Yesterday's paused time stays on yesterday; today gets a fresh session
@@ -814,6 +1175,7 @@ impl WorkLoggerApp {
     }
 
     pub fn pause_all_timers(&mut self) {
+        self.roll_over_days();
         let now = Utc::now();
         let n = self.engine.pause_all(now);
         self.save_active_timers();
@@ -842,9 +1204,13 @@ impl WorkLoggerApp {
         if self.refuse_if_locked(card_id) {
             return;
         }
+        self.roll_over_days();
         let now = Utc::now();
         let cleaned = new_desc.trim().to_string();
         let prev_secs = self.engine.current_session_secs(card_id, now);
+        let short = self.engine.active_timers.get(card_id).and_then(|t| {
+            self.too_short_note(prev_secs, t.continued)
+        });
         if let Some(ev) =
             self.engine
                 .switch_task(card_id, cleaned, &self.config.device_id, now)
@@ -854,7 +1220,9 @@ impl WorkLoggerApp {
         self.last_heartbeat_at = now;
         self.save_workspace();
         self.save_active_timers();
-        if prev_secs > 0 {
+        if let Some(note) = short {
+            self.show_toast(format!("{} was {note} → New session started", format_hms(prev_secs)));
+        } else if prev_secs > 0 {
             self.show_toast(format!(
                 "Logged {} → New session started",
                 format_hms(prev_secs)
@@ -867,13 +1235,14 @@ impl WorkLoggerApp {
     /// Ends the box's open session, running or paused: its time goes to history
     /// and the counter returns to zero, so the next start is a new session.
     pub fn stop_card_timer(&mut self, card_id: &str) {
-        let Some(timer) = self.engine.active_timers.get(card_id).cloned() else {
-            return;
-        };
         // An interrupted-timer prompt decides how much of this session counts
         if self.pending_recoveries.iter().any(|i| i.card_id == card_id) {
             return;
         }
+        self.roll_over_days();
+        let Some(timer) = self.engine.active_timers.get(card_id).cloned() else {
+            return;
+        };
         let now = Utc::now();
         let secs = timer.elapsed_secs(now);
         let earlier = self.engine.sessions.get(&timer.session_id).cloned();
@@ -894,16 +1263,17 @@ impl WorkLoggerApp {
         }
         self.last_heartbeat_at = now;
         self.save_active_timers();
-        self.show_toast(if secs > 0 {
-            format!("Stopped · {} logged", format_hms(secs))
-        } else {
-            "Stopped".to_string()
+        self.show_toast(match self.too_short_note(secs, timer.continued) {
+            Some(note) => format!("Stopped · {} was {note}", format_hms(secs)),
+            None if secs > 0 => format!("Stopped · {} logged", format_hms(secs)),
+            None => "Stopped".to_string(),
         });
         // Publish right away so the box unlocks on the other Mac
         self.sync_now();
     }
 
     pub fn commit_card_active_session(&mut self, card_id: &str) {
+        self.roll_over_days();
         let now = Utc::now();
         if let Some(ev) = self
             .engine
@@ -915,22 +1285,50 @@ impl WorkLoggerApp {
         }
     }
 
-    pub fn add_manual_session(&mut self, card_id: &str, description: String, mins: u64) {
+    /// Adds time worked away from the timer, on `date` (today when `None`).
+    pub fn add_manual_session(
+        &mut self,
+        card_id: &str,
+        description: String,
+        mins: u64,
+        date: Option<NaiveDate>,
+    ) {
         let ev = self.engine.add_manual_session(
             card_id,
             description,
             mins,
+            date,
             &self.config.device_id,
             Utc::now(),
         );
         let _ = self.storage.append_session_event(&ev);
-        self.show_toast(format!("Added {mins}m manual session"));
+        self.show_toast(match date.filter(|d| *d != self.today()) {
+            Some(d) => format!("Added {mins}m manual session on {}", d.format("%b %d")),
+            None => format!("Added {mins}m manual session"),
+        });
     }
 
-    pub fn update_session(&mut self, session_id: &str, description: String, duration_secs: u64) {
+    /// The day typed into a date field: `Ok(None)` when left empty (today),
+    /// `Err` when it can't be read as a date.
+    pub fn typed_date(&self, text: &str) -> Result<Option<NaiveDate>, ()> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        crate::model::parse_date_loose(text, self.today())
+            .map(Some)
+            .ok_or(())
+    }
+
+    pub fn update_session(
+        &mut self,
+        session_id: &str,
+        description: String,
+        duration_secs: u64,
+        date: Option<NaiveDate>,
+    ) {
         if let Some(ev) =
             self.engine
-                .update_session(session_id, description, duration_secs, Utc::now())
+                .update_session(session_id, description, duration_secs, date, Utc::now())
         {
             let _ = self.storage.append_session_event(&ev);
             self.show_toast("Updated session");
@@ -1168,6 +1566,7 @@ impl WorkLoggerApp {
         self.manual_modal_open = true;
         self.manual_desc_draft.clear();
         self.manual_dur_draft = "30".to_string();
+        self.manual_date_draft.clear();
     }
 
     pub fn open_settings_modal(&mut self) {
@@ -1180,6 +1579,7 @@ impl WorkLoggerApp {
         self.commit_pending_note_text();
         self.save_workspace();
         self.save_notes();
+        self.save_invoices();
         self.checkpoint_sessions();
     }
 
@@ -1193,6 +1593,16 @@ impl WorkLoggerApp {
             let notes = self.storage.notes();
             if !crate::sync::same_items(&notes, &self.notes.notes) {
                 self.notes.set_notes(notes);
+            }
+            let invoices = self.storage.invoices();
+            if !crate::sync::same_items(&invoices, &self.invoices) {
+                self.invoices = invoices;
+            }
+            if let Some(id) = &self.open_invoice_id {
+                // Deleted on the other Mac while open here
+                if !self.invoices.iter().any(|i| &i.id == id) {
+                    self.open_invoice_id = None;
+                }
             }
         }
         if sessions {
@@ -1351,6 +1761,9 @@ impl WorkLoggerApp {
         self.commit_pending_note_text();
         self.save_workspace();
         self.save_notes();
+        if self.invoices_dirty {
+            self.save_invoices();
+        }
         let r = self.storage.refresh();
         self.show_storage_state(r.items, r.sessions);
         self.refresh_remote_timers();
@@ -1373,7 +1786,12 @@ impl WorkLoggerApp {
 
     pub fn resolve_recovery_item(&mut self, card_id: &str, action: RecoveryAction) {
         let now = Utc::now();
-        self.engine.resolve_recovery(card_id, action, now);
+        let events = self
+            .engine
+            .resolve_recovery(card_id, action, &self.config.device_id, now);
+        for ev in &events {
+            let _ = self.storage.append_session_event(ev);
+        }
         self.pending_recoveries.retain(|i| i.card_id != card_id);
         self.last_heartbeat_at = now;
         self.save_active_timers();
@@ -1464,6 +1882,8 @@ impl WorkLoggerApp {
             }
         }
 
+        self.roll_over_days();
+
         if elapsed_since_hb >= 60 && self.pending_recoveries.is_empty() {
             self.engine.touch_heartbeats(now);
             self.last_heartbeat_at = now;
@@ -1547,6 +1967,7 @@ impl eframe::App for WorkLoggerApp {
             ActiveView::Canvas => render_canvas_view(ctx, self, pal),
             ActiveView::Notes => render_notes_view(ctx, self, pal),
             ActiveView::Report => render_report_view(ctx, self, pal),
+            ActiveView::Invoices => render_invoices_view(ctx, self, pal),
         }
 
         // Modals & Toast
@@ -1560,6 +1981,15 @@ impl eframe::App for WorkLoggerApp {
         } else {
             // Idle: wake every few seconds only to check the sync folder
             ctx.request_repaint_after(Duration::from_secs(5));
+        }
+
+        // Same for invoice edits
+        if self.invoices_dirty {
+            if self.last_invoices_save.elapsed() > Duration::from_millis(900) {
+                self.save_invoices();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(950));
+            }
         }
 
         // Flush note edits that are still unsaved once typing pauses
@@ -1581,6 +2011,7 @@ impl eframe::App for WorkLoggerApp {
     fn on_exit(&mut self) {
         self.commit_note_edit();
         self.save_notes();
+        self.save_invoices();
         self.save_config();
         self.save_workspace();
         self.save_active_timers();

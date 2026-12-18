@@ -1,4 +1,4 @@
-use crate::model::{MemoGroup, ReportRow};
+use crate::model::{Invoice, MemoGroup, ReportRow};
 use chrono::Local;
 use std::error::Error;
 use std::path::Path;
@@ -28,14 +28,18 @@ pub fn export_report_csv(
     for r in rows {
         let start_local = r.started_at.with_timezone(&Local);
         let end_local = r.ended_at.with_timezone(&Local);
+        // Ends on a later calendar day than it started (worked past midnight)
+        let later_days = (end_local.date_naive() - start_local.date_naive()).num_days();
         wtr.write_record([
-            end_local.format("%Y-%m-%d").to_string(),
+            r.day.format("%Y-%m-%d").to_string(),
             r.client.clone(),
             r.card_title.clone(),
             r.description.clone(),
             start_local.format("%H:%M").to_string(),
             if r.is_running {
                 "Active".to_string()
+            } else if later_days > 0 {
+                format!("{} (+{later_days}d)", end_local.format("%H:%M"))
             } else {
                 end_local.format("%H:%M").to_string()
             },
@@ -80,8 +84,8 @@ pub fn export_memo_summary_csv(
             g.card_title.clone(),
             g.memo.clone(),
             g.count.to_string(),
-            g.first.with_timezone(&Local).format("%Y-%m-%d").to_string(),
-            g.last.with_timezone(&Local).format("%Y-%m-%d").to_string(),
+            g.first.format("%Y-%m-%d").to_string(),
+            g.last.format("%Y-%m-%d").to_string(),
             format!("{:.2}", g.raw_secs as f64 / 3600.0),
             format!("{:.2}", g.rounded_secs as f64 / 3600.0),
             if g.billable { "Yes" } else { "No" }.to_string(),
@@ -90,6 +94,34 @@ pub fn export_memo_summary_csv(
             format!("{:.2}", g.amount),
         ])?;
     }
+    wtr.flush()?;
+    Ok(())
+}
+
+/// An invoice's rows as a spreadsheet: one line per row, then the total.
+pub fn export_invoice_csv(path: &Path, inv: &Invoice) -> Result<(), Box<dyn Error>> {
+    let mut wtr = csv::Writer::from_path(path)?;
+    wtr.write_record(["Date", "Ticket", "Description", "Hours", "Hourly_Rate", "Currency", "Amount"])?;
+    for line in &inv.lines {
+        wtr.write_record([
+            line.date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
+            line.ticket.clone(),
+            line.description.clone(),
+            format!("{:.2}", line.hours),
+            format!("{:.2}", inv.hourly_rate),
+            inv.currency.clone(),
+            format!("{:.2}", line.hours * inv.hourly_rate),
+        ])?;
+    }
+    wtr.write_record([
+        String::new(),
+        String::new(),
+        format!("Total ({})", inv.number),
+        format!("{:.2}", inv.total_hours()),
+        format!("{:.2}", inv.hourly_rate),
+        inv.currency.clone(),
+        format!("{:.2}", inv.total_amount()),
+    ])?;
     wtr.flush()?;
     Ok(())
 }
@@ -116,6 +148,7 @@ mod tests {
             description: "Fixed \"quote\", comma, and API".into(),
             started_at: now,
             ended_at: now,
+            day: now.date_naive(),
             raw_secs: 1800,
             rounded_secs: 1800,
             amount: 42.5,

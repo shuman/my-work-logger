@@ -1,9 +1,9 @@
 use crate::app::WorkLoggerApp;
 use crate::model::{
-    format_hms, format_short_hm, RecoveryAction, RoundingRule, ThemeMode, COLOR_PALETTE,
-    COLOR_PRESETS,
+    day_start_label, format_hms, format_short_hm, DayZone, RecoveryAction, RoundingRule,
+    ThemeMode, COLOR_PALETTE, COLOR_PRESETS, MAX_DAY_START_HOUR,
 };
-use crate::ui::theme::{bold, duration_field, 
+use crate::ui::theme::{bold, duration_field, ButtonFx, FxButton,
     apply_egui_theme, close_icon_button, mix_color, parse_hex_color, render_modal_scrim, Palette,
 };
 use eframe::egui::{self, Color32, CornerRadius, CursorIcon, FontId, Key, RichText, Stroke, Vec2};
@@ -15,6 +15,7 @@ pub fn render_modals(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette)
     render_settings_modal(ctx, app, pal);
     render_archived_modal(ctx, app, pal);
     render_archived_notes_modal(ctx, app, pal);
+    crate::ui::invoices::render_invoice_dialogs(ctx, app, pal);
     render_recovery_modal(ctx, app, pal);
 }
 
@@ -76,11 +77,12 @@ pub(crate) fn segmented_option(
         },
     ))
     .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(min_w, 34.0));
+    .min_size(Vec2::new(min_w, 34.0))
+    .fx(8);
     ui.add(btn).clicked()
 }
 
-fn primary_btn(label: &str, pal: Palette, min_w: f32) -> egui::Button<'_> {
+pub(crate) fn primary_btn(label: &str, pal: Palette, min_w: f32) -> FxButton<'_> {
     egui::Button::new(
         RichText::new(label)
             .size(13.5)
@@ -91,9 +93,10 @@ fn primary_btn(label: &str, pal: Palette, min_w: f32) -> egui::Button<'_> {
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(8))
     .min_size(Vec2::new(min_w, 36.0))
+    .fx(8)
 }
 
-fn secondary_btn(label: &str, pal: Palette, min_w: f32) -> egui::Button<'_> {
+pub(crate) fn secondary_btn(label: &str, pal: Palette, min_w: f32) -> FxButton<'_> {
     egui::Button::new(
         RichText::new(label)
             .size(13.5)
@@ -103,6 +106,7 @@ fn secondary_btn(label: &str, pal: Palette, min_w: f32) -> egui::Button<'_> {
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(8))
     .min_size(Vec2::new(min_w, 36.0))
+    .fx(8)
 }
 
 fn render_client_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
@@ -729,6 +733,38 @@ fn render_manual_entry_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                 });
             });
 
+            let today = app.today();
+            let mut date = Ok(None);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    RichText::new("Date")
+                        .size(13.5)
+                        .family(bold())
+                        .color(pal.text_secondary),
+                );
+                ui.horizontal(|ui| {
+                    if segmented_option(ui, "Today", app.manual_date_draft.trim().is_empty(), pal, 70.0) {
+                        app.manual_date_draft.clear();
+                    }
+                    let yesterday = today - chrono::Duration::days(1);
+                    let is_yesterday =
+                        crate::model::parse_date_loose(&app.manual_date_draft, today) == Some(yesterday);
+                    if segmented_option(ui, "Yesterday", is_yesterday, pal, 92.0) {
+                        app.manual_date_draft = yesterday.format("%Y-%m-%d").to_string();
+                    }
+                    ui.add_space(6.0);
+                    date = crate::ui::theme::date_field(
+                        ui,
+                        &mut app.manual_date_draft,
+                        110.0,
+                        today,
+                        "Other day",
+                        pal,
+                    );
+                });
+            });
+
             ui.add_space(4.0);
             ui.separator();
 
@@ -737,6 +773,7 @@ fn render_manual_entry_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
                     if ui
                         .add_enabled(
                             app.manual_modal_card_id.is_some()
+                                && date.is_ok()
                                 && crate::model::parse_duration_mins(&app.manual_dur_draft).is_some(),
                             primary_btn("Add Session", pal, 128.0),
                         )
@@ -755,7 +792,8 @@ fn render_manual_entry_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: 
         if let Some(cid) = app.manual_modal_card_id.clone() {
             let desc = app.manual_desc_draft.trim().to_string();
             if let Some(mins) = crate::model::parse_duration_mins(&app.manual_dur_draft) {
-                app.add_manual_session(&cid, desc, mins);
+                let day = app.typed_date(&app.manual_date_draft).ok().flatten();
+                app.add_manual_session(&cid, desc, mins, day);
                 app.manual_desc_draft.clear();
             }
         }
@@ -1064,7 +1102,8 @@ fn render_archived_notes_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal
                                                 })
                                                 .stroke(Stroke::NONE)
                                                 .corner_radius(CornerRadius::same(8))
-                                                .min_size(Vec2::new(0.0, 32.0));
+                                                .min_size(Vec2::new(0.0, 32.0))
+                                                .fx(8);
                                                 let resp = ui.add(del).on_hover_text(
                                                     "Permanently delete. This can't be undone",
                                                 );
@@ -1126,6 +1165,7 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
     let mut restore_backup = false;
     let mut open_backups = false;
     let mut config_changed = false;
+    let mut rules_changed = false;
 
     egui::Window::new("settings_modal_window")
         .title_bar(false)
@@ -1163,6 +1203,14 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
             });
 
             ui.separator();
+
+            // Everything between the header and the footer scrolls on small windows
+            let body_h = (ctx.screen_rect().height() - 210.0).max(240.0);
+            egui::ScrollArea::vertical()
+                .max_height(body_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 14.0);
 
             // Section 1: Cloud Sync Folder
             section_card(ui, pal, |ui| {
@@ -1226,6 +1274,125 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
                         }
                     }
                 });
+            });
+
+            // Section: how days and sessions are counted
+            section_card(ui, pal, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(
+                    RichText::new("Days & Sessions")
+                        .size(14.5)
+                        .family(bold())
+                        .color(pal.text_primary),
+                );
+                ui.label(
+                    RichText::new("Decides which day your time counts on, in reports, \"Today\" and invoices. A session belongs to the day it started; a timer still running when the day ends is split there, so each day keeps its own hours.")
+                        .size(13.0)
+                        .color(pal.text_secondary),
+                );
+                ui.add_space(2.0);
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        Vec2::new(145.0, 34.0),
+                        egui::Label::new(
+                            RichText::new("Count days in")
+                                .size(14.0)
+                                .family(bold())
+                                .color(pal.text_secondary),
+                        ),
+                    );
+                    for zone in [DayZone::Local, DayZone::Utc] {
+                        if segmented_option(ui, zone.label(), app.config.day_zone == zone, pal, 104.0) {
+                            app.config.day_zone = zone;
+                            rules_changed = true;
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        Vec2::new(145.0, 34.0),
+                        egui::Label::new(
+                            RichText::new("A day starts at")
+                                .size(14.0)
+                                .family(bold())
+                                .color(pal.text_secondary),
+                        ),
+                    );
+                    let mut hour = app.config.day_start_hour.min(MAX_DAY_START_HOUR);
+                    egui::ComboBox::from_id_salt("settings_day_start_hour")
+                        .width(112.0)
+                        .selected_text(RichText::new(day_start_label(hour)).size(13.5))
+                        .show_ui(ui, |ui| {
+                            for h in 0..=MAX_DAY_START_HOUR {
+                                ui.selectable_value(&mut hour, h, day_start_label(h));
+                            }
+                        });
+                    if hour != app.config.day_start_hour {
+                        app.config.day_start_hour = hour;
+                        rules_changed = true;
+                    }
+                    ui.label(
+                        RichText::new(format!("{} clock", app.config.day_zone.label()))
+                            .size(12.5)
+                            .color(pal.text_muted),
+                    );
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "On this Mac's clock a day now runs {}.",
+                        app.config.day_rule().local_span(app.today())
+                    ))
+                    .size(12.5)
+                    .color(pal.text_muted),
+                );
+                ui.add_space(2.0);
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        Vec2::new(145.0, 34.0),
+                        egui::Label::new(
+                            RichText::new("Shortest session")
+                                .size(14.0)
+                                .family(bold())
+                                .color(pal.text_secondary),
+                        ),
+                    );
+                    const STEPS: [u64; 8] = [0, 1, 2, 5, 10, 15, 20, 30];
+                    let at = STEPS
+                        .iter()
+                        .position(|m| *m >= app.config.min_session_mins)
+                        .unwrap_or(STEPS.len() - 1);
+                    if ui.add(secondary_btn("−", pal, 38.0)).clicked() && at > 0 {
+                        app.config.min_session_mins = STEPS[at - 1];
+                        rules_changed = true;
+                    }
+                    egui::Frame::new()
+                        .fill(pal.bg_input)
+                        .stroke(Stroke::new(1.2_f32, pal.border_strong))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(egui::Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(match app.config.min_session_mins {
+                                    0 => "Off".to_string(),
+                                    m => format!("{m} min"),
+                                })
+                                .font(FontId::monospace(14.0))
+                                .color(pal.text_primary),
+                            );
+                        });
+                    if ui.add(secondary_btn("+", pal, 38.0)).clicked() && at + 1 < STEPS.len() {
+                        app.config.min_session_mins = STEPS[at + 1];
+                        rules_changed = true;
+                    }
+                });
+                ui.label(
+                    RichText::new("Tracked sessions shorter than this (a timer started by accident) aren't counted anywhere. They stay in the log, so lowering this brings them back. Manual entries always count.")
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
             });
 
             // Section: Backup
@@ -1441,6 +1608,7 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
                     }
                 });
             });
+                });
 
             // Footer
             ui.horizontal(|ui| {
@@ -1460,6 +1628,10 @@ fn render_settings_modal(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pale
             });
         });
 
+    if rules_changed {
+        app.apply_time_rules();
+        config_changed = true;
+    }
     if config_changed {
         app.save_config();
     }

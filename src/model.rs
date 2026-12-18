@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -136,6 +136,14 @@ pub struct SessionRecord {
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
     pub deleted: bool,
+    /// Carries on a session that was split at the day boundary, so it counts
+    /// however short it is (the sitting as a whole was long enough).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub continued: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +154,9 @@ pub enum SessionEvent {
         session_id: String,
         description: String,
         duration_secs: u64,
+        /// Set when the edit moved the session to another day.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<DateTime<Utc>>,
         updated_at: DateTime<Utc>,
     },
     Deleted {
@@ -170,6 +181,9 @@ pub struct ActiveTimerState {
     pub logged_secs: u64,
     #[serde(default)]
     pub logged_desc: String,
+    /// This session carries on one that was split at the day boundary.
+    #[serde(default)]
+    pub continued: bool,
 }
 
 impl ActiveTimerState {
@@ -278,6 +292,161 @@ pub struct LocalConfig {
     /// Hardware id of the Mac this config belongs to (detects copied settings)
     #[serde(default)]
     pub machine_id: String,
+    /// Tracked sessions shorter than this aren't counted anywhere (0 = count all).
+    /// Manual entries always count.
+    #[serde(default = "default_min_session_mins")]
+    pub min_session_mins: u64,
+    /// Hour of the night a new work day begins (0 = midnight). Work before it
+    /// belongs to the previous day, so a late night stays on one date.
+    /// Which clock counts a day (local time or UTC) and the hour it begins.
+    #[serde(default)]
+    pub day_zone: DayZone,
+    #[serde(default)]
+    pub day_start_hour: u32,
+    /// "From" block put on new invoices: your name, then any details.
+    /// Rounding used for the last invoice, offered again for the next
+    #[serde(default)]
+    pub invoice_rounding: HoursRounding,
+}
+
+impl LocalConfig {
+    pub fn day_rule(&self) -> DayRule {
+        DayRule {
+            zone: self.day_zone,
+            start_hour: self.day_start_hour.min(MAX_DAY_START_HOUR),
+        }
+    }
+}
+
+pub fn default_min_session_mins() -> u64 {
+    10
+}
+
+/// Latest hour the work day can be set to start at.
+pub const MAX_DAY_START_HOUR: u32 = 10;
+
+/// Which clock decides where one day ends and the next begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DayZone {
+    /// This Mac's time zone
+    #[default]
+    Local,
+    Utc,
+}
+
+impl DayZone {
+    pub fn label(self) -> &'static str {
+        match self {
+            DayZone::Local => "Local time",
+            DayZone::Utc => "UTC",
+        }
+    }
+}
+
+/// How days are counted: a day begins at `start_hour` on the `zone` clock.
+/// Reports, "today" totals and invoices all use the same rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DayRule {
+    pub zone: DayZone,
+    pub start_hour: u32,
+}
+
+impl DayRule {
+    fn hour(self) -> u32 {
+        self.start_hour.min(MAX_DAY_START_HOUR)
+    }
+
+    /// The work day a moment belongs to.
+    pub fn date_of(self, t: DateTime<Utc>) -> NaiveDate {
+        let shift = Duration::hours(self.hour() as i64);
+        match self.zone {
+            DayZone::Local => (t.with_timezone(&Local) - shift).date_naive(),
+            DayZone::Utc => (t - shift).date_naive(),
+        }
+    }
+
+    /// The moment work day `date` begins.
+    pub fn start_of(self, date: NaiveDate) -> DateTime<Utc> {
+        let naive = date
+            .and_hms_opt(self.hour(), 0, 0)
+            .unwrap_or_else(|| date.and_time(Default::default()));
+        match self.zone {
+            DayZone::Utc => Utc.from_utc_datetime(&naive),
+            // A clock change can skip or repeat this hour; take the first valid moment
+            DayZone::Local => Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&(naive + Duration::hours(1))).earliest())
+                .map(|t| t.with_timezone(&Utc))
+                .unwrap_or_else(|| Utc.from_utc_datetime(&naive)),
+        }
+    }
+
+    /// "6:00 AM – 6:00 AM": when a day begins and ends on this Mac's clock.
+    pub fn local_span(self, date: NaiveDate) -> String {
+        let fmt = |d: NaiveDate| {
+            self.start_of(d)
+                .with_timezone(&Local)
+                .format("%-I:%M %p")
+                .to_string()
+        };
+        format!("{} – {}", fmt(date), fmt(date + Duration::days(1)))
+    }
+}
+
+/// Reads a date however it was typed: "2026-12-03", "03 Dec 2026", "Dec 3",
+/// "3/12/2026" (day first). A date without a year means the most recent such
+/// day: this year's, or last year's if that would be well into the future.
+pub fn parse_date_loose(text: &str, today: NaiveDate) -> Option<NaiveDate> {
+    let cleaned = text.replace(',', " ");
+    let t = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.is_empty() {
+        return None;
+    }
+    const FORMATS: [&str; 9] = [
+        "%Y-%m-%d", "%Y/%m/%d", "%d %b %Y", "%d %B %Y", "%b %d %Y", "%B %d %Y", "%d/%m/%Y",
+        "%d-%m-%Y", "%d.%m.%Y",
+    ];
+    let sane = |d: &NaiveDate| (2000..2200).contains(&d.year());
+    let try_all = |s: &str| {
+        FORMATS
+            .iter()
+            .filter_map(|f| NaiveDate::parse_from_str(s, f).ok())
+            .find(sane)
+    };
+    if let Some(d) = try_all(&t) {
+        return Some(d);
+    }
+    let in_year = |year: i32| {
+        try_all(&format!("{t} {year}")).or_else(|| try_all(&format!("{t}/{year}")))
+    };
+    let d = in_year(today.year())?;
+    if d > today + Duration::days(31) {
+        return in_year(today.year() - 1).or(Some(d));
+    }
+    Some(d)
+}
+
+/// "15:43–00:20 +1d": a session's clock times on this Mac, marking an end that
+/// falls on a later calendar day than the start.
+pub fn time_span_label(start: DateTime<Utc>, end: DateTime<Utc>) -> String {
+    let (s, e) = (start.with_timezone(&Local), end.with_timezone(&Local));
+    let days = (e.date_naive() - s.date_naive()).num_days();
+    let span = format!("{}–{}", s.format("%H:%M"), e.format("%H:%M"));
+    if days > 0 {
+        format!("{span} +{days}d")
+    } else {
+        span
+    }
+}
+
+/// "Midnight", "6:00 AM": the day's starting hour, for settings.
+pub fn day_start_label(hour: u32) -> String {
+    match hour {
+        0 => "Midnight".to_string(),
+        h => format!("{h}:00 AM"),
+    }
 }
 
 fn default_currency() -> String {
@@ -345,6 +514,8 @@ pub struct ReportRow {
     pub description: String,
     pub started_at: DateTime<Utc>,
     pub ended_at: DateTime<Utc>,
+    /// The work day this session counts on (the day it started)
+    pub day: NaiveDate,
     pub raw_secs: u64,
     pub rounded_secs: u64,
     pub amount: f64,
@@ -425,8 +596,161 @@ pub struct MemoGroup {
     pub raw_secs: u64,
     pub rounded_secs: u64,
     pub amount: f64,
-    pub first: DateTime<Utc>,
-    pub last: DateTime<Utc>,
+    /// First and last work day the memo was worked on
+    pub first: NaiveDate,
+    pub last: NaiveDate,
+    /// End of the most recent session (decides which wording of the memo is shown)
+    pub latest: DateTime<Utc>,
+}
+
+/// How an invoice turns tracked time into billed hours, line by line.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HoursRounding {
+    /// Hundredths of an hour (5.27)
+    #[default]
+    Exact,
+    Quarter,
+    Half,
+    Whole,
+}
+
+impl HoursRounding {
+    pub const ALL: [HoursRounding; 4] = [
+        HoursRounding::Exact,
+        HoursRounding::Quarter,
+        HoursRounding::Half,
+        HoursRounding::Whole,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            HoursRounding::Exact => "Exact",
+            HoursRounding::Quarter => "0.25 h",
+            HoursRounding::Half => "0.5 h",
+            HoursRounding::Whole => "1 h",
+        }
+    }
+
+    /// Tracked seconds as billed hours: to the nearest step, and never down to
+    /// nothing for time that was really worked.
+    pub fn hours(&self, secs: u64) -> f64 {
+        if secs == 0 {
+            return 0.0;
+        }
+        let hours = secs as f64 / 3600.0;
+        let step = match self {
+            HoursRounding::Exact => 0.01,
+            HoursRounding::Quarter => 0.25,
+            HoursRounding::Half => 0.5,
+            HoursRounding::Whole => 1.0,
+        };
+        let rounded = ((hours / step).round() * step).max(step);
+        (rounded * 100.0).round() / 100.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InvoiceStatus {
+    /// Still being put together: everything can be edited, and it can be deleted.
+    #[default]
+    Draft,
+    /// Sent to the client: locked until explicitly unlocked.
+    Sent,
+    /// Sent and paid: locked.
+    Paid,
+}
+
+impl InvoiceStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            InvoiceStatus::Draft => "Draft",
+            InvoiceStatus::Sent => "Sent",
+            InvoiceStatus::Paid => "Paid",
+        }
+    }
+
+    pub fn locked(&self) -> bool {
+        !matches!(self, InvoiceStatus::Draft)
+    }
+}
+
+/// One row of an invoice: a task on a day and the hours billed for it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InvoiceLine {
+    pub id: String,
+    #[serde(default)]
+    pub date: Option<NaiveDate>,
+    #[serde(default)]
+    pub ticket: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub hours: f64,
+    /// Tracked time the row was built from (0 for a row typed by hand).
+    #[serde(default)]
+    pub tracked_secs: u64,
+    /// Sessions the row was built from, so their time isn't invoiced twice.
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
+/// An invoice for one client and period. Built from tracked time, then freely
+/// edited; synced between Macs like boxes and notes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Invoice {
+    pub id: String,
+    #[serde(default)]
+    pub number: String,
+    /// Who the invoice is from: name on the first line, details below.
+    #[serde(default)]
+    pub from: String,
+    /// Who is billed: name on the first line, details below.
+    #[serde(default)]
+    pub bill_to: String,
+    /// Client group whose time the rows came from.
+    #[serde(default)]
+    pub client: String,
+    pub period_start: NaiveDate,
+    pub period_end: NaiveDate,
+    pub issued_on: NaiveDate,
+    #[serde(default)]
+    pub hourly_rate: f64,
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub status: InvoiceStatus,
+    /// How tracked time was turned into the rows' hours.
+    #[serde(default)]
+    pub rounding: HoursRounding,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub lines: Vec<InvoiceLine>,
+    /// Day it was marked as sent / as paid.
+    #[serde(default)]
+    pub sent_on: Option<NaiveDate>,
+    #[serde(default)]
+    pub paid_on: Option<NaiveDate>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Invoice {
+    pub fn total_hours(&self) -> f64 {
+        let sum: f64 = self.lines.iter().map(|l| l.hours).sum();
+        // Adding zero turns the -0.0 an empty sum gives into a plain 0
+        (sum * 100.0).round() / 100.0 + 0.0
+    }
+
+    pub fn total_amount(&self) -> f64 {
+        (self.total_hours() * self.hourly_rate * 100.0).round() / 100.0
+    }
+
+    pub fn locked(&self) -> bool {
+        self.status.locked()
+    }
 }
 
 /// Reads a typed duration as minutes. A bare number means minutes; `h`/`hr`/`hrs`/
