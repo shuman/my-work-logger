@@ -54,6 +54,21 @@ pub struct NewInvoiceDraft {
 pub enum InvoiceConfirm {
     Delete(String),
     Rebuild(String),
+    /// Invoice id, payment id
+    RemovePayment(String, String),
+}
+
+/// What the "Record payment" dialog holds while it's open.
+#[derive(Debug, Clone)]
+pub struct PaymentDraft {
+    pub client: String,
+    /// The invoice the payment is used on first, when the dialog was opened from one.
+    pub first: Option<String>,
+    /// Day the money arrived, as typed
+    pub date: String,
+    /// Amount, as typed
+    pub amount: String,
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +274,7 @@ pub struct WorkLoggerApp {
     last_invoices_save: Instant,
     pub new_invoice: Option<NewInvoiceDraft>,
     pub invoice_confirm: Option<InvoiceConfirm>,
+    pub payment_draft: Option<PaymentDraft>,
 
     // Toast notification
     toast: Option<(String, Instant)>,
@@ -440,6 +456,7 @@ impl WorkLoggerApp {
             last_invoices_save: Instant::now(),
             new_invoice: None,
             invoice_confirm: None,
+            payment_draft: None,
             toast: startup_notice.map(|m| (m, Instant::now())),
             // First pass right after startup
             last_sync_scan: Instant::now()
@@ -709,12 +726,16 @@ impl WorkLoggerApp {
             InvoiceStatus::Sent => {
                 inv.sent_on = Some(today);
                 inv.paid_on = None;
+                // Payments recorded before it was unlocked still count
+                crate::invoice::settle(inv);
             }
             InvoiceStatus::Paid => {
                 inv.sent_on = inv.sent_on.or(Some(today));
-                inv.paid_on = Some(today);
+                crate::invoice::pay_in_full(inv, today);
             }
         }
+        inv.updated_at = Utc::now();
+        let status = inv.status;
         let number = inv.number.clone();
         self.save_invoices();
         self.show_toast(match status {
@@ -724,6 +745,98 @@ impl WorkLoggerApp {
         });
     }
 
+    /// Opens the "Record payment" dialog: for the invoice given, or else for the
+    /// client whose unpaid invoice is the oldest.
+    pub fn open_record_payment(&mut self, invoice_id: Option<&str>) {
+        self.save_invoices();
+        let from = invoice_id.and_then(|id| self.invoice(id)).filter(|i| i.awaiting_payment());
+        let (client, first, amount) = match from {
+            Some(inv) => (
+                inv.client.clone(),
+                Some(inv.id.clone()),
+                crate::invoice::format_money(inv.balance()),
+            ),
+            None => {
+                let oldest = self
+                    .invoices
+                    .iter()
+                    .filter(|i| i.awaiting_payment())
+                    .min_by_key(|i| (i.issued_on, i.period_start, i.created_at));
+                let Some(oldest) = oldest else {
+                    self.show_toast("No sent invoice is waiting for payment");
+                    return;
+                };
+                (oldest.client.clone(), None, String::new())
+            }
+        };
+        self.payment_draft = Some(PaymentDraft {
+            client,
+            first,
+            date: self.today().format("%Y-%m-%d").to_string(),
+            amount,
+            note: String::new(),
+        });
+    }
+
+    /// Records the payment the dialog describes.
+    pub fn record_payment(&mut self) {
+        let Some(draft) = self.payment_draft.clone() else {
+            return;
+        };
+        let today = self.today();
+        let (Some(date), Some(amount)) = (
+            crate::model::parse_date_loose(&draft.date, today),
+            crate::invoice::parse_money(&draft.amount),
+        ) else {
+            return;
+        };
+        let (applied, left) = crate::invoice::record_payment(
+            &mut self.invoices,
+            &draft.client,
+            draft.first.as_deref(),
+            date,
+            amount,
+            &draft.note,
+            Utc::now(),
+        );
+        if applied.is_empty() {
+            return;
+        }
+        self.payment_draft = None;
+        self.save_invoices();
+        let curr = self.config.currency_symbol.trim().to_string();
+        let money = |v: f64| format!("{curr}{}", crate::invoice::format_money(v));
+        let paid_off = applied
+            .iter()
+            .filter(|a| self.invoice(&a.invoice_id).is_some_and(|i| i.status == InvoiceStatus::Paid))
+            .count();
+        let recorded: f64 = applied.iter().map(|a| a.amount).sum();
+        let mut text = if applied.len() == 1 {
+            let number = self.invoice(&applied[0].invoice_id).map(|i| i.number.clone()).unwrap_or_default();
+            format!("Recorded {} on {number}", money(recorded))
+        } else {
+            format!("Recorded {} across {} invoices", money(recorded), applied.len())
+        };
+        if paid_off > 0 {
+            text.push_str(&format!(", {paid_off} now paid in full"));
+        }
+        if left > 0.0 {
+            text.push_str(&format!(". {} was more than is owed and is not recorded", money(left)));
+        }
+        self.show_toast(text);
+    }
+
+    /// Takes a recorded payment back.
+    pub fn remove_payment(&mut self, id: &str, payment_id: &str) {
+        let Some(inv) = self.invoices.iter_mut().find(|i| i.id == id) else {
+            return;
+        };
+        crate::invoice::remove_payment(inv, payment_id);
+        inv.updated_at = Utc::now();
+        self.save_invoices();
+        self.show_toast("Payment removed");
+    }
+
     /// Deletes a draft. Sent and paid invoices are kept until unlocked.
     pub fn delete_invoice(&mut self, id: &str) {
         let Some(inv) = self.invoice(id).cloned() else {
@@ -731,6 +844,10 @@ impl WorkLoggerApp {
         };
         if inv.locked() {
             self.show_toast("Unlock the invoice before deleting it");
+            return;
+        }
+        if !inv.payments.is_empty() {
+            self.show_toast("This invoice has payments recorded. Remove them before deleting it");
             return;
         }
         self.save_invoices();
