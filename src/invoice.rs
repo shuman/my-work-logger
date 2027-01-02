@@ -2,7 +2,7 @@
 //! task, how long), plus the small text helpers the invoice editor needs.
 
 use crate::engine::{normalize_memo, WorkEngine};
-use crate::model::{HoursRounding, Invoice, InvoiceLine, InvoiceStatus};
+use crate::model::{HoursRounding, Invoice, InvoiceLine, InvoiceStatus, Payment};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -219,6 +219,7 @@ pub fn new_invoice(
         lines: built.lines,
         sent_on: None,
         paid_on: None,
+        payments: Vec::new(),
         created_at: now,
         updated_at: now,
     }
@@ -442,6 +443,147 @@ pub fn split_ticket(memo: &str) -> (String, String) {
             .trim_end_matches(SEP);
     }
     (keys.join(", "), text.trim().to_string())
+}
+
+// ---------------------------------------------------------------- payments
+
+/// Part of a payment going to one invoice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Applied {
+    pub invoice_id: String,
+    pub amount: f64,
+}
+
+fn cents(amount: f64) -> i64 {
+    (amount * 100.0).round() as i64
+}
+
+/// A typed amount: "1500", "1,500.50", "$1 500". More than zero.
+pub fn parse_money(text: &str) -> Option<f64> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if text.contains('-') || cleaned.is_empty() {
+        return None;
+    }
+    let amount: f64 = cleaned.parse().ok()?;
+    (amount.is_finite() && amount > 0.0 && amount < 1e12).then(|| round2(amount))
+}
+
+/// The client's sent invoices that are still owed money, in the order a payment
+/// is used on them: `first` if it is one of them, then the oldest.
+pub fn owed<'a>(invoices: &'a [Invoice], client: &str, first: Option<&str>) -> Vec<&'a Invoice> {
+    let mut of: Vec<&Invoice> = invoices
+        .iter()
+        .filter(|i| i.client == client && i.awaiting_payment())
+        .collect();
+    of.sort_by(|a, b| {
+        // Issued on the same day: the one for the earlier period is the older
+        (Some(a.id.as_str()) != first, a.issued_on, a.period_start, a.created_at, &a.number)
+            .cmp(&(Some(b.id.as_str()) != first, b.issued_on, b.period_start, b.created_at, &b.number))
+    });
+    of
+}
+
+/// How a payment from a client is split over what they owe: each invoice in
+/// turn is paid off before the next gets anything. Also gives what is left of
+/// the amount once nothing more is owed.
+pub fn allocate(invoices: &[Invoice], client: &str, first: Option<&str>, amount: f64) -> (Vec<Applied>, f64) {
+    let mut left = cents(amount).max(0);
+    let mut out = Vec::new();
+    for inv in owed(invoices, client, first) {
+        if left == 0 {
+            break;
+        }
+        let part = left.min(cents(inv.balance()));
+        if part > 0 {
+            out.push(Applied {
+                invoice_id: inv.id.clone(),
+                amount: part as f64 / 100.0,
+            });
+            left -= part;
+        }
+    }
+    (out, left as f64 / 100.0)
+}
+
+/// Brings the status in line with the money received: paid once nothing is
+/// owed, sent again when a payment is taken back.
+pub fn settle(inv: &mut Invoice) {
+    if inv.payments.is_empty() {
+        return;
+    }
+    inv.payments.sort_by_key(|p| p.date);
+    match inv.status {
+        InvoiceStatus::Sent if inv.balance() <= 0.0 => {
+            inv.status = InvoiceStatus::Paid;
+            inv.paid_on = inv.payments.iter().map(|p| p.date).max();
+        }
+        InvoiceStatus::Paid if inv.balance() > 0.0 => {
+            inv.status = InvoiceStatus::Sent;
+            inv.paid_on = None;
+        }
+        _ => {}
+    }
+}
+
+/// Records a payment from a client, split as [`allocate`] says. Returns where
+/// it went and what was left over (and so not recorded).
+pub fn record_payment(
+    invoices: &mut [Invoice],
+    client: &str,
+    first: Option<&str>,
+    date: NaiveDate,
+    amount: f64,
+    note: &str,
+    now: DateTime<Utc>,
+) -> (Vec<Applied>, f64) {
+    let (applied, left) = allocate(invoices, client, first, amount);
+    for part in &applied {
+        if let Some(inv) = invoices.iter_mut().find(|i| i.id == part.invoice_id) {
+            inv.payments.push(Payment {
+                id: Uuid::new_v4().to_string(),
+                date,
+                amount: part.amount,
+                note: note.trim().to_string(),
+            });
+            inv.updated_at = now;
+            settle(inv);
+        }
+    }
+    (applied, left)
+}
+
+/// Takes a payment back. A paid invoice goes back to sent.
+pub fn remove_payment(inv: &mut Invoice, payment_id: &str) {
+    let before = inv.payments.len();
+    inv.payments.retain(|p| p.id != payment_id);
+    if inv.payments.len() == before {
+        return;
+    }
+    if inv.payments.is_empty() && inv.status == InvoiceStatus::Paid {
+        inv.status = InvoiceStatus::Sent;
+        inv.paid_on = None;
+    }
+    settle(inv);
+}
+
+/// Marks an invoice as paid in full: whatever is still owed is recorded as
+/// received on `date`.
+pub fn pay_in_full(inv: &mut Invoice, date: NaiveDate) {
+    inv.status = InvoiceStatus::Sent;
+    let owed = inv.balance();
+    if owed > 0.0 || inv.payments.is_empty() {
+        inv.payments.push(Payment {
+            id: Uuid::new_v4().to_string(),
+            date,
+            amount: owed,
+            note: String::new(),
+        });
+    }
+    inv.status = InvoiceStatus::Paid;
+    inv.paid_on = inv.payments.iter().map(|p| p.date).max();
 }
 
 #[cfg(test)]
@@ -759,5 +901,110 @@ mod tests {
         assert_eq!(period_label(inv.period_start, inv.period_end), "01 Dec 2026 – 15 Dec 2026");
         inv.period_start = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
         assert_eq!(file_stem(&inv), "YPI-Dev-Team-Invoice-16-Nov-to-15-Dec-2026");
+    }
+
+    /// A sent invoice for `hours` at $10/h, issued on the given day.
+    fn sent(number: &str, day: u32, hours: f64) -> Invoice {
+        let mut inv = new_invoice(&[], "C", "", "", "$", dec(1), dec(2), HoursRounding::Exact, BuiltLines::default(), dec(day), at(day, 0, 0));
+        inv.number = number.to_string();
+        inv.hourly_rate = 10.0;
+        let mut line = blank_line(Some(dec(day)));
+        line.hours = hours;
+        inv.lines.push(line);
+        inv.status = InvoiceStatus::Sent;
+        inv
+    }
+
+    #[test]
+    fn a_payment_pays_off_the_oldest_invoice_first() {
+        // Owed: 100, 200, 300, given newest first
+        let mut all = vec![sent("3", 9, 30.0), sent("1", 3, 10.0), sent("2", 6, 20.0)];
+        let (applied, left) = record_payment(&mut all, "C", None, dec(20), 250.0, " wire 42 ", at(20, 0, 0));
+        assert_eq!(left, 0.0);
+        assert_eq!(applied.iter().map(|a| a.amount).collect::<Vec<_>>(), vec![100.0, 150.0]);
+        let by = |n: &str| all.iter().find(|i| i.number == n).unwrap();
+        assert_eq!((by("1").status, by("1").balance(), by("1").paid_on), (InvoiceStatus::Paid, 0.0, Some(dec(20))));
+        assert_eq!((by("2").status, by("2").received(), by("2").balance()), (InvoiceStatus::Sent, 150.0, 50.0));
+        assert!(by("2").partly_paid());
+        assert_eq!(by("2").payments[0].note, "wire 42");
+        assert!(by("3").payments.is_empty() && !by("3").partly_paid());
+
+        // The rest, and more than is owed: the extra is handed back
+        let (applied, left) = record_payment(&mut all, "C", None, dec(22), 400.0, "", at(22, 0, 0));
+        assert_eq!(applied.iter().map(|a| a.amount).collect::<Vec<_>>(), vec![50.0, 300.0]);
+        assert_eq!(left, 50.0);
+        assert!(all.iter().all(|i| i.status == InvoiceStatus::Paid));
+        assert_eq!(by_number(&all, "2").payments.len(), 2);
+        assert!(owed(&all, "C", None).is_empty());
+    }
+
+    fn by_number<'a>(all: &'a [Invoice], n: &str) -> &'a Invoice {
+        all.iter().find(|i| i.number == n).unwrap()
+    }
+
+    #[test]
+    fn a_payment_can_start_with_one_invoice_and_skips_drafts_and_other_clients() {
+        let mut other = sent("other", 1, 50.0);
+        other.client = "D".into();
+        let mut draft = sent("draft", 2, 50.0);
+        draft.status = InvoiceStatus::Draft;
+        let mut all = vec![sent("1", 3, 10.0), sent("2", 6, 20.0), other, draft];
+        let second = all[1].id.clone();
+        let (applied, left) = allocate(&all, "C", Some(&second), 230.0);
+        assert_eq!(left, 0.0);
+        assert_eq!(applied[0], Applied { invoice_id: second.clone(), amount: 200.0 });
+        assert_eq!(applied[1].amount, 30.0);
+        record_payment(&mut all, "C", Some(&second), dec(20), 0.1 + 0.2, "", at(20, 0, 0));
+        assert_eq!(all[1].received(), 0.3);
+        assert_eq!(all[1].balance(), 199.7);
+        assert_eq!((all[2].received(), all[3].received()), (0.0, 0.0));
+    }
+
+    #[test]
+    fn taking_a_payment_back_reopens_the_invoice() {
+        let mut inv = sent("1", 3, 10.0);
+        let mut all = vec![inv.clone()];
+        record_payment(&mut all, "C", None, dec(10), 40.0, "", at(10, 0, 0));
+        record_payment(&mut all, "C", None, dec(12), 60.0, "", at(12, 0, 0));
+        inv = all.remove(0);
+        assert_eq!((inv.status, inv.paid_on), (InvoiceStatus::Paid, Some(dec(12))));
+        let last = inv.payments[1].id.clone();
+        remove_payment(&mut inv, &last);
+        assert_eq!((inv.status, inv.paid_on, inv.balance()), (InvoiceStatus::Sent, None, 60.0));
+        let first = inv.payments[0].id.clone();
+        remove_payment(&mut inv, &first);
+        assert_eq!((inv.status, inv.received(), inv.balance()), (InvoiceStatus::Sent, 0.0, 100.0));
+    }
+
+    #[test]
+    fn marking_as_paid_records_what_was_still_owed() {
+        let mut all = vec![sent("1", 3, 10.0)];
+        record_payment(&mut all, "C", None, dec(10), 40.0, "", at(10, 0, 0));
+        let mut inv = all.remove(0);
+        pay_in_full(&mut inv, dec(15));
+        assert_eq!((inv.status, inv.paid_on, inv.balance()), (InvoiceStatus::Paid, Some(dec(15)), 0.0));
+        assert_eq!(inv.payments.iter().map(|p| p.amount).collect::<Vec<_>>(), vec![40.0, 60.0]);
+
+        // Marked as paid before payments existed: counts as received in full
+        let mut old = sent("old", 3, 10.0);
+        old.status = InvoiceStatus::Paid;
+        assert_eq!((old.received(), old.balance(), old.partly_paid()), (100.0, 0.0, false));
+        // and reads the same from a file written before payments existed
+        let mut json = serde_json::to_value(&old).unwrap();
+        json.as_object_mut().unwrap().remove("payments");
+        let back: Invoice = serde_json::from_value(json).unwrap();
+        assert_eq!(back, old);
+    }
+
+    #[test]
+    fn amounts_are_read_as_typed() {
+        assert_eq!(parse_money("1500"), Some(1500.0));
+        assert_eq!(parse_money(" $1,500.50 "), Some(1500.5));
+        assert_eq!(parse_money("1 500"), Some(1500.0));
+        assert_eq!(parse_money("0"), None);
+        assert_eq!(parse_money("-20"), None);
+        assert_eq!(parse_money(""), None);
+        assert_eq!(parse_money("abc"), None);
+        assert_eq!(parse_money("1.2.3"), None);
     }
 }

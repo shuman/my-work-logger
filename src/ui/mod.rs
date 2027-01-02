@@ -1,4 +1,5 @@
 pub mod canvas;
+pub mod date_range;
 pub mod header;
 pub mod history_drawer;
 pub mod invoices;

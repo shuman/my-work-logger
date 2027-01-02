@@ -989,7 +989,7 @@ impl WorkEngine {
             .values()
             .filter(|s| self.is_logged(s) && s.card_id == card_id)
             .collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.ended_at));
+        list.sort_by_key(|a| (std::cmp::Reverse(a.ended_at), a.id.clone()));
         list
     }
 
@@ -1001,7 +1001,7 @@ impl WorkEngine {
             .values()
             .filter(|s| !s.deleted && s.card_id == card_id)
             .collect();
-        list.sort_by_key(|s| std::cmp::Reverse(s.ended_at));
+        list.sort_by_key(|s| (std::cmp::Reverse(s.ended_at), s.id.clone()));
         let mut seen = HashSet::new();
         list.into_iter()
             .filter(|s| !s.description.trim().is_empty() && seen.insert(normalize_memo(&s.description)))
@@ -1160,7 +1160,13 @@ impl WorkEngine {
             }
         }
 
-        rows.sort_by_key(|a| std::cmp::Reverse((a.day, a.started_at)));
+        // Newest first; sessions that started at the same moment keep a fixed order
+        rows.sort_by(|a, b| {
+            (b.day, b.started_at)
+                .cmp(&(a.day, a.started_at))
+                .then_with(|| a.card_id.cmp(&b.card_id))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
         rows
     }
 
@@ -1200,7 +1206,14 @@ impl WorkEngine {
                 total_amount: acc.total_amount,
             })
             .collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.total_secs));
+        // Most time first. Clients with the same time keep a fixed order (by
+        // name): the map above hands them over in a different order each time.
+        list.sort_by(|a, b| {
+            b.total_secs
+                .cmp(&a.total_secs)
+                .then_with(|| a.client.to_lowercase().cmp(&b.client.to_lowercase()))
+                .then_with(|| a.client.cmp(&b.client))
+        });
         list
     }
 
@@ -1722,6 +1735,41 @@ mod tests {
         assert_eq!(groups[0].raw_secs, 90 * 60);
         assert_eq!(groups[1].count, 1);
         assert_eq!(engine.recent_memos(&card, 5), vec!["Fix login bug".to_string(), "Review PR".to_string()]);
+    }
+
+    #[test]
+    fn clients_with_the_same_time_keep_their_order_in_the_report() {
+        let mut engine = WorkEngine::new();
+        engine.seed_starter_cards();
+        let base = Utc::now() - Duration::days(2);
+        let names = ["Kartikey", "dfgmbh", "YPIDev", "Acme", "Zeta", "Beta"];
+        let mut ids = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let id = if i < engine.cards.len() {
+                engine.cards[i].id.clone()
+            } else {
+                let first = engine.cards[0].id.clone();
+                engine.duplicate_card(&first, 316.0, 250.0, Some(20.0)).expect("a copy").id
+            };
+            engine.cards.iter_mut().find(|c| c.id == id).unwrap().client = name.to_string();
+            ids.push(id);
+        }
+        for (i, id) in ids.iter().enumerate() {
+            // YPIDev has the most time; everyone else has the same
+            let mins = if names[i] == "YPIDev" { 120 } else { 45 };
+            engine.add_manual_session(id, "Work".into(), mins, None, "mac-a", base);
+        }
+        let today = Utc::now().with_timezone(&Local).date_naive();
+        let order = |engine: &WorkEngine| -> Vec<String> {
+            let rows = engine.build_report_rows(today - Duration::days(7), today, None, BillableFilter::All, RoundingRule::Exact, Utc::now());
+            WorkEngine::client_rollups(&rows).into_iter().map(|r| r.client).collect()
+        };
+        let first = order(&engine);
+        assert_eq!(first, vec!["YPIDev", "Acme", "Beta", "dfgmbh", "Kartikey", "Zeta"]);
+        // The same every time it is worked out, as it is on every redraw
+        for _ in 0..50 {
+            assert_eq!(order(&engine), first);
+        }
     }
 
     // ---- Days: which day a session counts on ----

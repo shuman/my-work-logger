@@ -2,7 +2,9 @@
 //! is edited in place. Sent and paid invoices are locked until unlocked.
 
 use crate::app::{InvoiceConfirm, WorkLoggerApp};
-use crate::invoice::{blank_line, format_hours, format_money, parse_hours, period_label, reround};
+use crate::invoice::{
+    allocate, blank_line, format_hours, format_money, owed, parse_hours, parse_money, period_label, reround,
+};
 use crate::model::{format_hms, parse_date_loose, HoursRounding, Invoice, InvoiceStatus};
 use crate::ui::modals::{primary_btn, secondary_btn, segmented_option};
 use crate::ui::report::kpi_card;
@@ -58,23 +60,34 @@ fn money(currency: &str, amount: f64) -> String {
     format!("{}{}", currency.trim(), format_money(amount))
 }
 
-fn status_color(status: InvoiceStatus, pal: Palette) -> Color32 {
-    match status {
+/// The colour an invoice's state is shown in. Partly paid sits between sent
+/// and paid.
+fn status_color(inv: &Invoice, pal: Palette) -> Color32 {
+    match inv.status {
         InvoiceStatus::Draft => pal.warning,
+        InvoiceStatus::Sent if inv.partly_paid() => mix_color(pal.primary, pal.running_green, 0.55),
         InvoiceStatus::Sent => pal.primary,
         InvoiceStatus::Paid => pal.running_green,
     }
 }
 
-fn status_chip(ui: &mut egui::Ui, status: InvoiceStatus, pal: Palette) {
-    let fg = status_color(status, pal);
+fn status_label(inv: &Invoice) -> &'static str {
+    if inv.partly_paid() {
+        "Partly paid"
+    } else {
+        inv.status.label()
+    }
+}
+
+fn status_chip(ui: &mut egui::Ui, inv: &Invoice, pal: Palette) {
+    let fg = status_color(inv, pal);
     egui::Frame::new()
         .fill(mix_color(pal.bg_surface, fg, 0.16))
         .corner_radius(CornerRadius::same(99))
         .inner_margin(egui::Margin::symmetric(9, 2))
         .show(ui, |ui| {
             ui.label(
-                RichText::new(status.label())
+                RichText::new(status_label(inv))
                     .size(11.5)
                     .family(bold())
                     .color(if pal.is_dark { fg } else { mix_color(fg, Color32::BLACK, 0.25) }),
@@ -98,6 +111,8 @@ fn list(ui: &mut egui::Ui, app: &mut WorkLoggerApp, pal: Palette) {
     let mut pdf: Option<String> = None;
     let mut ask_delete: Option<String> = None;
     let mut new_invoice = false;
+    let mut record_payment = false;
+    let any_owed = app.invoices.iter().any(|i| i.awaiting_payment());
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -121,6 +136,14 @@ fn list(ui: &mut egui::Ui, app: &mut WorkLoggerApp, pal: Palette) {
             if ui.add(primary_btn("+  New invoice", pal, 132.0)).clicked() {
                 new_invoice = true;
             }
+            if any_owed
+                && ui
+                    .add(secondary_btn("Record payment", pal, 132.0))
+                    .on_hover_text("Money came in: use it on the client's oldest unpaid invoices")
+                    .clicked()
+            {
+                record_payment = true;
+            }
         });
     });
     ui.add_space(16.0);
@@ -132,8 +155,12 @@ fn list(ui: &mut egui::Ui, app: &mut WorkLoggerApp, pal: Palette) {
         (of.len(), of.iter().map(|i| i.total_amount()).sum())
     };
     let (drafts, draft_amt) = sum(InvoiceStatus::Draft);
-    let (sent, sent_amt) = sum(InvoiceStatus::Sent);
-    let (paid, paid_amt) = sum(InvoiceStatus::Paid);
+    let (sent, _) = sum(InvoiceStatus::Sent);
+    let (paid, _) = sum(InvoiceStatus::Paid);
+    let billed = |i: &&Invoice| i.status != InvoiceStatus::Draft;
+    let owed_amt: f64 = app.invoices.iter().filter(billed).map(|i| i.balance()).sum();
+    let received_amt: f64 = app.invoices.iter().filter(billed).map(|i| i.received()).sum();
+    let partly = app.invoices.iter().filter(|i| i.partly_paid()).count();
     let count = |n: usize| format!("{n} {}", if n == 1 { "invoice" } else { "invoices" });
     ui.columns(3, |cols| {
         kpi_card(
@@ -147,16 +174,20 @@ fn list(ui: &mut egui::Ui, app: &mut WorkLoggerApp, pal: Palette) {
         kpi_card(
             &mut cols[1],
             "Awaiting payment",
-            &money(&curr, sent_amt),
-            &format!("{} sent", count(sent)),
+            &money(&curr, owed_amt),
+            &if partly > 0 {
+                format!("{} sent, {partly} partly paid", count(sent))
+            } else {
+                format!("{} sent", count(sent))
+            },
             pal.primary,
             pal,
         );
         kpi_card(
             &mut cols[2],
-            "Paid",
-            &money(&curr, paid_amt),
-            &count(paid),
+            "Received",
+            &money(&curr, received_amt),
+            &format!("{} paid in full", count(paid)),
             pal.running_green,
             pal,
         );
@@ -247,7 +278,7 @@ fn list(ui: &mut egui::Ui, app: &mut WorkLoggerApp, pal: Palette) {
                             let (dot, _) =
                                 ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
                             ui.painter()
-                                .circle_filled(dot.center(), 5.0, status_color(inv.status, pal));
+                                .circle_filled(dot.center(), 5.0, status_color(inv, pal));
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 3.0;
                                 ui.horizontal(|ui| {
@@ -270,7 +301,7 @@ fn list(ui: &mut egui::Ui, app: &mut WorkLoggerApp, pal: Palette) {
                                     {
                                         open = Some(inv.id.clone());
                                     }
-                                    status_chip(ui, inv.status, pal);
+                                    status_chip(ui, inv, pal);
                                 });
                                 ui.label(
                                     RichText::new(format!(
@@ -313,6 +344,9 @@ fn list(ui: &mut egui::Ui, app: &mut WorkLoggerApp, pal: Palette) {
                                 );
                                 ui.add_space(12.0);
                                 let when = match (inv.status, inv.sent_on, inv.paid_on) {
+                                    _ if inv.partly_paid() => {
+                                        format!("{} still owed", money(&inv.currency, inv.balance()))
+                                    }
                                     (InvoiceStatus::Paid, _, Some(d)) => format!("Paid {}", d.format("%b %d")),
                                     (InvoiceStatus::Sent, Some(d), _) => format!("Sent {}", d.format("%b %d")),
                                     _ => format!("Issued {}", inv.issued_on.format("%b %d")),
@@ -328,6 +362,9 @@ fn list(ui: &mut egui::Ui, app: &mut WorkLoggerApp, pal: Palette) {
 
     if new_invoice {
         app.open_new_invoice(None, None);
+    }
+    if record_payment {
+        app.open_record_payment(None);
     }
     if let Some(id) = open {
         app.open_invoice_id = Some(id);
@@ -349,6 +386,8 @@ enum Action {
     Status(InvoiceStatus),
     AskDelete,
     AskRebuild,
+    RecordPayment,
+    AskRemovePayment(String),
 }
 
 fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
@@ -380,7 +419,7 @@ fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
             action = Some(Action::Back);
         }
         ui.add_space(4.0);
-        status_chip(ui, inv.status, pal);
+        status_chip(ui, &inv, pal);
 
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             match inv.status {
@@ -394,7 +433,18 @@ fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
                     }
                 }
                 InvoiceStatus::Sent => {
-                    if ui.add(primary_btn("Mark as paid", pal, 118.0)).clicked() {
+                    if ui
+                        .add(primary_btn("Record payment", pal, 132.0))
+                        .on_hover_text("Money came in for this invoice, all of it or a part")
+                        .clicked()
+                    {
+                        action = Some(Action::RecordPayment);
+                    }
+                    if ui
+                        .add(secondary_btn("Mark as paid", pal, 106.0))
+                        .on_hover_text("Records what is still owed as received today")
+                        .clicked()
+                    {
                         action = Some(Action::Status(InvoiceStatus::Paid));
                     }
                 }
@@ -431,7 +481,7 @@ fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
     ui.add_space(12.0);
 
     if locked {
-        let tint = status_color(inv.status, pal);
+        let tint = status_color(&inv, pal);
         egui::Frame::new()
             .fill(mix_color(pal.bg_surface, tint, 0.10))
             .stroke(Stroke::new(1.0_f32, mix_color(pal.border, tint, 0.45)))
@@ -444,6 +494,12 @@ fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
                 };
                 let text = match inv.status {
                     InvoiceStatus::Paid => format!("Paid{}. ", when(inv.paid_on)),
+                    _ if inv.partly_paid() => format!(
+                        "Sent{}. {} received, {} still owed. ",
+                        when(inv.sent_on),
+                        money(&inv.currency, inv.received()),
+                        money(&inv.currency, inv.balance())
+                    ),
                     _ => format!("Sent{}. ", when(inv.sent_on)),
                 };
                 ui.label(
@@ -467,6 +523,11 @@ fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
             ui.set_width(ui.available_width());
             sheet(ui, &mut inv, locked, today, pal);
         });
+
+    if locked || !inv.payments.is_empty() {
+        ui.add_space(12.0);
+        payments_card(ui, &inv, &mut action, pal);
+    }
 
     if !locked {
         ui.add_space(8.0);
@@ -504,8 +565,93 @@ fn editor(ui: &mut egui::Ui, app: &mut WorkLoggerApp, id: &str, pal: Palette) {
         Some(Action::Status(status)) => app.set_invoice_status(id, status),
         Some(Action::AskDelete) => app.invoice_confirm = Some(InvoiceConfirm::Delete(id.to_string())),
         Some(Action::AskRebuild) => app.invoice_confirm = Some(InvoiceConfirm::Rebuild(id.to_string())),
+        Some(Action::RecordPayment) => app.open_record_payment(Some(id)),
+        Some(Action::AskRemovePayment(payment)) => {
+            app.invoice_confirm = Some(InvoiceConfirm::RemovePayment(id.to_string(), payment))
+        }
         None => {}
     }
+}
+
+/// Money received for the invoice. It sits outside the sheet because it isn't
+/// part of what the client was sent, so it stays editable on a locked invoice.
+fn payments_card(ui: &mut egui::Ui, inv: &Invoice, action: &mut Option<Action>, pal: Palette) {
+    egui::Frame::new()
+        .fill(pal.bg_surface)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::symmetric(30, 20))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Payments received")
+                        .size(15.0)
+                        .family(bold())
+                        .color(pal.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let summary = if inv.balance() > 0.0 {
+                        format!(
+                            "{} of {} received  ·  {} still owed",
+                            money(&inv.currency, inv.received()),
+                            money(&inv.currency, inv.total_amount()),
+                            money(&inv.currency, inv.balance())
+                        )
+                    } else {
+                        format!("{} received in full", money(&inv.currency, inv.received()))
+                    };
+                    ui.label(RichText::new(summary).size(13.0).color(pal.text_secondary));
+                });
+            });
+            if inv.payments.is_empty() {
+                ui.label(
+                    RichText::new(if inv.status == InvoiceStatus::Paid {
+                        "Marked as paid, with no payments listed."
+                    } else {
+                        "Nothing received yet. When money arrives, even a part of it, use Record payment."
+                    })
+                    .size(13.0)
+                    .color(pal.text_muted),
+                );
+                return;
+            }
+            ui.add_space(4.0);
+            for payment in &inv.payments {
+                hairline(ui, pal.border);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(110.0, 30.0),
+                        egui::Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(110.0);
+                            ui.label(
+                                RichText::new(payment.date.format("%d %b %Y").to_string())
+                                    .size(13.5)
+                                    .color(pal.text_primary),
+                            );
+                        },
+                    );
+                    ui.label(
+                        RichText::new(if payment.note.is_empty() { "—" } else { payment.note.as_str() })
+                            .size(13.5)
+                            .color(pal.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if delete_icon_button(ui, pal, "Remove this payment").clicked() {
+                            *action = Some(Action::AskRemovePayment(payment.id.clone()));
+                        }
+                        ui.label(
+                            RichText::new(money(&inv.currency, payment.amount))
+                                .font(FontId::monospace(14.0))
+                                .color(pal.text_primary),
+                        );
+                    });
+                });
+            }
+        });
 }
 
 /// A block of fixed width inside a row.
@@ -1265,8 +1411,14 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
                     let total = CellStyle::new(15.0, primary).mono().right();
                     fixed(ui, 150.0, Align::RIGHT, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        cell_caption(ui, "AMOUNT DUE", pal);
-                        static_cell(ui, &money(&inv.currency, inv.total_amount()), 150.0, &total);
+                        // Once money has come in, what matters is what is left
+                        if inv.status != InvoiceStatus::Draft && inv.received() > 0.0 {
+                            cell_caption(ui, "BALANCE DUE", pal);
+                            static_cell(ui, &money(&inv.currency, inv.balance()), 150.0, &total);
+                        } else {
+                            cell_caption(ui, "AMOUNT DUE", pal);
+                            static_cell(ui, &money(&inv.currency, inv.total_amount()), 150.0, &total);
+                        }
                     });
                     fixed(ui, 104.0, Align::RIGHT, |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -1452,7 +1604,14 @@ fn sheet(ui: &mut egui::Ui, inv: &mut Invoice, locked: bool, today: NaiveDate, p
                 total_row(ui, "Total hours", format_hours(inv.total_hours()), false);
                 total_row(ui, "Hourly rate", money(&inv.currency, inv.hourly_rate), false);
                 hairline(ui, pal.border_strong);
-                total_row(ui, "Amount due", money(&inv.currency, inv.total_amount()), true);
+                if inv.status != InvoiceStatus::Draft && inv.received() > 0.0 {
+                    total_row(ui, "Invoice total", money(&inv.currency, inv.total_amount()), false);
+                    total_row(ui, "Received", money(&inv.currency, inv.received()), false);
+                    hairline(ui, pal.border_strong);
+                    total_row(ui, "Balance due", money(&inv.currency, inv.balance()), true);
+                } else {
+                    total_row(ui, "Amount due", money(&inv.currency, inv.total_amount()), true);
+                }
             });
         });
     });
@@ -1483,6 +1642,7 @@ fn hairline(ui: &mut egui::Ui, color: Color32) {
 
 pub fn render_invoice_dialogs(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
     new_invoice_dialog(ctx, app, pal);
+    payment_dialog(ctx, app, pal);
     confirm_dialog(ctx, app, pal);
 }
 
@@ -1761,6 +1921,279 @@ fn new_invoice_dialog(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette
     }
 }
 
+fn payment_dialog(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
+    let Some(mut draft) = app.payment_draft.clone() else {
+        return;
+    };
+    let clicked_scrim = render_modal_scrim(ctx, "payment_scrim", pal);
+    let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
+    let today = app.today();
+    let mut clients: Vec<String> = Vec::new();
+    for inv in app.invoices.iter().filter(|i| i.awaiting_payment()) {
+        if !clients.contains(&inv.client) {
+            clients.push(inv.client.clone());
+        }
+    }
+    clients.sort();
+
+    let mut record = false;
+    let mut close = clicked_scrim || esc_pressed;
+    let just_opened = !ctx.data(|d| d.get_temp::<bool>(Id::new("payment_dialog_open")).unwrap_or(false));
+    ctx.data_mut(|d| d.insert_temp(Id::new("payment_dialog_open"), true));
+
+    egui::Window::new("payment_window")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(500.0)
+        .min_width(500.0)
+        .max_width(500.0)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 12.0);
+
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        RichText::new("Record payment")
+                            .size(18.5)
+                            .family(bold())
+                            .color(pal.text_primary),
+                    );
+                    ui.label(
+                        RichText::new("Enter what arrived. It doesn't have to cover a whole invoice.")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(Align::TOP), |ui| {
+                    if close_icon_button(ui, pal, "Close (Esc)").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.separator();
+
+            let heading = |ui: &mut egui::Ui, text: &str| {
+                ui.label(
+                    RichText::new(text)
+                        .size(13.5)
+                        .family(bold())
+                        .color(pal.text_secondary),
+                );
+            };
+            let name = |client: &str| if client.trim().is_empty() { "No client".to_string() } else { client.to_string() };
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                heading(ui, "From");
+                let before = draft.client.clone();
+                egui::ComboBox::from_id_salt("payment_client")
+                    .width(ui.available_width())
+                    .selected_text(RichText::new(name(&draft.client)).size(14.0))
+                    .show_ui(ui, |ui| {
+                        for cl in &clients {
+                            ui.selectable_value(&mut draft.client, cl.clone(), name(cl));
+                        }
+                    });
+                if draft.client != before {
+                    // The invoice it was opened from belongs to the other client
+                    draft.first = None;
+                }
+            });
+
+            let mut amount_resp = None;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    heading(ui, "Amount received");
+                    amount_resp = Some(ui.add_sized(
+                        Vec2::new(170.0, 32.0),
+                        egui::TextEdit::singleline(&mut draft.amount)
+                            .id(Id::new("payment_amount"))
+                            .margin(Vec2::new(8.0, 7.0))
+                            .font(FontId::monospace(14.5))
+                            .hint_text("0.00"),
+                    ));
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    heading(ui, "Received on");
+                    ui.horizontal(|ui| {
+                        let _ = date_field(ui, &mut draft.date, 120.0, today, "Date", pal);
+                    });
+                });
+            });
+            if just_opened {
+                if let Some(resp) = &amount_resp {
+                    resp.request_focus();
+                }
+            }
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                heading(ui, "Note (optional)");
+                ui.add_sized(
+                    Vec2::new(ui.available_width(), 32.0),
+                    egui::TextEdit::singleline(&mut draft.note)
+                        .margin(Vec2::new(8.0, 7.0))
+                        .font(FontId::proportional(14.0))
+                        .hint_text("Bank reference, transfer ID…"),
+                );
+            });
+
+            // ---- Where the money goes ----
+            let amount = parse_money(&draft.amount);
+            let date = parse_date_loose(&draft.date, today);
+            let invoices = owed(&app.invoices, &draft.client, draft.first.as_deref());
+            let (applied, left) = allocate(&app.invoices, &draft.client, draft.first.as_deref(), amount.unwrap_or(0.0));
+            let total_owed: f64 = invoices.iter().map(|i| i.balance()).sum();
+            egui::Frame::new()
+                .fill(pal.desc_fill())
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(14, 11))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if draft.first.is_some() {
+                                "This invoice first, then the oldest"
+                            } else {
+                                "Oldest invoice first"
+                            })
+                            .size(12.5)
+                            .family(bold())
+                            .color(pal.text_secondary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} owed in all",
+                                    money(&app.config.currency_symbol, total_owed)
+                                ))
+                                .size(12.5)
+                                .color(pal.text_muted),
+                            );
+                        });
+                    });
+                    for inv in &invoices {
+                        let part = applied
+                            .iter()
+                            .find(|a| a.invoice_id == inv.id)
+                            .map_or(0.0, |a| a.amount);
+                        let after = ((inv.balance() - part) * 100.0).round() / 100.0;
+                        // One line per invoice, in columns: number, owed, this payment, what is left
+                        let (row, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 22.0),
+                            egui::Sense::hover(),
+                        );
+                        let y = row.center().y;
+                        let painter = ui.painter();
+                        let number = if inv.number.trim().is_empty() { "(no number)" } else { inv.number.trim() };
+                        painter.text(
+                            egui::pos2(row.left(), y),
+                            egui::Align2::LEFT_CENTER,
+                            number,
+                            FontId::new(13.5, bold()),
+                            pal.text_primary,
+                        );
+                        painter.text(
+                            egui::pos2(row.left() + 150.0, y),
+                            egui::Align2::LEFT_CENTER,
+                            format!("owes {}", money(&inv.currency, inv.balance())),
+                            FontId::proportional(13.0),
+                            pal.text_secondary,
+                        );
+                        if part > 0.0 {
+                            painter.text(
+                                egui::pos2(row.right() - 128.0, y),
+                                egui::Align2::RIGHT_CENTER,
+                                format!("+{}", money(&inv.currency, part)),
+                                FontId::monospace(13.5),
+                                pal.text_primary,
+                            );
+                        }
+                        let (text, color) = if part <= 0.0 {
+                            ("not covered".to_string(), pal.text_muted)
+                        } else if after <= 0.0 {
+                            ("paid in full".to_string(), pal.running_green)
+                        } else {
+                            (format!("{} left", money(&inv.currency, after)), pal.warning)
+                        };
+                        painter.text(
+                            egui::pos2(row.right(), y),
+                            egui::Align2::RIGHT_CENTER,
+                            text,
+                            FontId::proportional(12.5),
+                            color,
+                        );
+                    }
+                    if left > 0.0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} is more than this client owes. Only {} will be recorded.",
+                                money(&app.config.currency_symbol, left),
+                                money(&app.config.currency_symbol, total_owed)
+                            ))
+                            .size(12.5)
+                            .color(pal.warning),
+                        );
+                    }
+                    if !draft.amount.trim().is_empty() && amount.is_none() {
+                        ui.label(
+                            RichText::new("Enter the amount as a number, like 1500 or 1,500.50.")
+                                .size(12.5)
+                                .color(pal.danger),
+                        );
+                    }
+                    if date.is_none() {
+                        ui.label(
+                            RichText::new("Enter the day the money arrived, like 3 Dec or 2026-12-03.")
+                                .size(12.5)
+                                .color(pal.danger),
+                        );
+                    }
+                });
+
+            ui.add_space(2.0);
+            ui.separator();
+            let ready = !applied.is_empty() && date.is_some();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(ready, primary_btn("Record payment", pal, 140.0))
+                        .clicked()
+                    {
+                        record = true;
+                    }
+                    if ui.add(secondary_btn("Cancel", pal, 100.0)).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            let enter = amount_resp.is_some_and(|r| r.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter && ready {
+                record = true;
+            }
+        });
+
+    if record {
+        app.payment_draft = Some(draft);
+        app.record_payment();
+    } else if close {
+        app.payment_draft = None;
+    } else {
+        app.payment_draft = Some(draft);
+    }
+    if app.payment_draft.is_none() {
+        ctx.data_mut(|d| d.remove::<bool>(Id::new("payment_dialog_open")));
+    }
+}
+
 fn confirm_dialog(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
     let Some(ask) = app.invoice_confirm.clone() else {
         return;
@@ -1779,6 +2212,13 @@ fn confirm_dialog(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
             "Rows that came from tracked time are replaced with fresh ones for this invoice's period, so edits made to them are lost. Rows you added by hand are kept.",
             "Rebuild",
             false,
+        ),
+        InvoiceConfirm::RemovePayment(id, _) => (
+            id.clone(),
+            "Remove this payment?",
+            "The amount counts as still owed again. If the invoice was paid in full, it goes back to sent.",
+            "Remove payment",
+            true,
         ),
     };
     let Some(number) = app.invoice(&id).map(|i| i.number.clone()) else {
@@ -1832,6 +2272,7 @@ fn confirm_dialog(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Palette) {
         match ask {
             InvoiceConfirm::Delete(id) => app.delete_invoice(&id),
             InvoiceConfirm::Rebuild(id) => app.rebuild_invoice(&id),
+            InvoiceConfirm::RemovePayment(id, payment) => app.remove_payment(&id, &payment),
         }
     } else if close {
         app.invoice_confirm = None;

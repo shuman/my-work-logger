@@ -41,7 +41,7 @@ A fast, lightweight, open-source visual time tracker written in **100% Pure Rust
 - **Memos for invoicing:** Each session carries a memo (what you worked on). While typing a memo, the box's recent memos are offered so the same task keeps the same wording.
 - **Accurate Billing Reports:** Filter by date range, client group, or billable/learning status; roll up multiple boards under one client; apply **Exact / 15 min / 30 min** rounding; edit sessions inline (memo, duration and day) or add manual entries for today or any earlier day (durations like `90`, `2h`, `120m`, `1h 30m`, `1:30`; a bare number is minutes); and export clean **CSV** files.
 - **Memo Summary:** Switch the report to *Memo summary* to see each client → project → memo added up ("Review PR ×30 · 12.5h · $312.50"), and export exactly that as an invoice-ready CSV. Memos match regardless of capitals, extra spaces or a trailing full stop.
-- **Invoices:** Pick a client and a period and get an invoice with one row per day and task: date, ticket, what was done, hours. Click any text to change it (dates come with a calendar), mark it **sent** to lock it, export a **PDF** or CSV, and keep every past invoice in one list (see [Invoices](#invoices)).
+- **Invoices:** Pick a client and a period and get an invoice with one row per day and task: date, ticket, what was done, hours. Click any text to change it (dates come with a calendar), mark it **sent** to lock it, record payments in full or in part, export a **PDF** or CSV, and keep every past invoice in one list (see [Invoices](#invoices)).
 
 ---
 
@@ -75,6 +75,7 @@ The **Invoices** tab turns tracked time into something you can send to a client.
 4. **Export PDF** (or CSV) and send it. Then **Mark as sent**.
 
 - **Draft → Sent → Paid.** A sent or paid invoice is **locked** so it stays exactly as the client received it. **Unlock** puts it back to draft. Only drafts can be deleted.
+- **Part payments.** When money arrives, click **Record payment** and enter the amount, the day and an optional note. It is used on that client's oldest unpaid invoice first and the rest carries to the next, so one transfer can cover several invoices. An invoice with some money in shows as **Partly paid** with its balance, turns **Paid** by itself once nothing is owed, and its PDF then shows *Received* and *Balance due*. Opened from one invoice, the payment goes to that invoice first. Payments are listed under the invoice and can be removed there.
 - **No time is billed twice.** Time that is already on another invoice is left out of new ones (the dialog tells you how much), unless you tick the box to include it. Deleting a draft frees its time again.
 - **Unfinished timers wait.** A session whose timer is still running or paused isn't put on an invoice, because it can still grow. The dialog shows how much is waiting; finish the timer and it can be billed.
 - **Rounding** is per row: exact, or to the nearest 0.25 h, 0.5 h or 1 h. Changing it later re-rounds the rows that came from tracked time and leaves hours you typed alone.

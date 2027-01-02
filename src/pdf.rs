@@ -4,7 +4,7 @@
 //! with those faces and is replaced.
 
 use crate::invoice::{format_hours, format_money, period_label};
-use crate::model::Invoice;
+use crate::model::{Invoice, InvoiceStatus};
 use chrono::NaiveDate;
 
 const PAGE_W: f32 = 595.28;
@@ -337,6 +337,9 @@ pub fn invoice_pdf(inv: &Invoice) -> Vec<u8> {
     let to_end = party(page, "BILL TO", &inv.bill_to, MARGIN + half, y, half);
     y = from_end.max(to_end) + 12.0;
 
+    // Once money has come in, the invoice shows what was received and what is left
+    let part_paid = inv.status != InvoiceStatus::Draft && inv.received() > 0.0;
+
     // ---- Period, rate and totals at a glance ----
     let strip_h = 46.0;
     page.fill(MARGIN, y, CONTENT_W, strip_h, FILL);
@@ -344,7 +347,11 @@ pub fn invoice_pdf(inv: &Invoice) -> Vec<u8> {
         ("PERIOD", period_label(inv.period_start, inv.period_end)),
         ("HOURLY RATE", money(&inv.currency, inv.hourly_rate)),
         ("TOTAL HOURS", format_hours(inv.total_hours())),
-        ("AMOUNT DUE", money(&inv.currency, inv.total_amount())),
+        if part_paid {
+            ("BALANCE DUE", money(&inv.currency, inv.balance()))
+        } else {
+            ("AMOUNT DUE", money(&inv.currency, inv.total_amount()))
+        },
     ];
     // The period is the longest value: it gets the widest cell
     let widths = [0.37, 0.21, 0.19, 0.23];
@@ -415,7 +422,7 @@ pub fn invoice_pdf(inv: &Invoice) -> Vec<u8> {
     } else {
         wrap(Face::Regular, 9.5, inv.notes.trim(), CONTENT_W)
     };
-    let totals_h = 86.0;
+    let totals_h = if part_paid { 131.0 } else { 86.0 };
     if y + totals_h > BOTTOM {
         pages.push(Page::default());
         y = MARGIN;
@@ -433,8 +440,22 @@ pub fn invoice_pdf(inv: &Invoice) -> Vec<u8> {
     y += 11.0;
     page.rule(label_x, right, y, RULE, 0.6);
     y += 20.0;
-    page.text(Face::Bold, 12.5, label_x, y, INK, "Amount due");
-    page.text_right(Face::Bold, 12.5, value_right, y, INK, &money(&inv.currency, inv.total_amount()));
+    if part_paid {
+        y -= 3.0;
+        page.text(Face::Regular, 10.0, label_x, y, SOFT, "Invoice total");
+        page.text_right(Face::Regular, 10.0, value_right, y, INK, &money(&inv.currency, inv.total_amount()));
+        y += 17.0;
+        page.text(Face::Regular, 10.0, label_x, y, SOFT, "Received");
+        page.text_right(Face::Regular, 10.0, value_right, y, INK, &money(&inv.currency, inv.received()));
+        y += 11.0;
+        page.rule(label_x, right, y, RULE, 0.6);
+        y += 20.0;
+        page.text(Face::Bold, 12.5, label_x, y, INK, "Balance due");
+        page.text_right(Face::Bold, 12.5, value_right, y, INK, &money(&inv.currency, inv.balance()));
+    } else {
+        page.text(Face::Bold, 12.5, label_x, y, INK, "Amount due");
+        page.text_right(Face::Bold, 12.5, value_right, y, INK, &money(&inv.currency, inv.total_amount()));
+    }
     y += 30.0;
 
     // ---- Notes ----
@@ -567,7 +588,7 @@ fn assemble(pages: &[Page], title: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::invoice::blank_line;
-    use crate::model::{HoursRounding, InvoiceLine, InvoiceStatus};
+    use crate::model::{HoursRounding, InvoiceLine, Payment};
     use chrono::Utc;
 
     fn line(day: u32, ticket: &str, text: &str, hours: f64) -> InvoiceLine {
@@ -598,6 +619,7 @@ mod tests {
             lines,
             sent_on: None,
             paid_on: None,
+            payments: Vec::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -647,6 +669,28 @@ mod tests {
         assert_eq!(s.matches("(03 Dec 2026)").count(), 1);
         // The en dash of the period is written as its Windows-1252 code
         assert!(s.contains("01 Dec 2026 \\226 15 Dec 2026"));
+    }
+
+    #[test]
+    fn a_partly_paid_invoice_shows_what_was_received_and_what_is_left() {
+        let mut inv = sample(vec![line(3, "", "Pentest", 8.0), line(4, "", "Review", 5.75)]);
+        // A draft never shows payments
+        let s = text(&invoice_pdf(&inv));
+        assert!(s.contains("(Amount due)") && s.contains("(AMOUNT DUE)") && !s.contains("(Received)"));
+        inv.status = InvoiceStatus::Sent;
+        inv.payments.push(Payment {
+            id: "p1".into(),
+            date: NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
+            amount: 143.75,
+            note: String::new(),
+        });
+        let pdf = invoice_pdf(&inv);
+        assert_eq!(assert_well_formed(&pdf), 1);
+        let s = text(&pdf);
+        for expected in ["(Invoice total)", "($343.75)", "(Received)", "($143.75)", "(Balance due)", "(BALANCE DUE)", "($200.00)"] {
+            assert!(s.contains(expected), "{expected}");
+        }
+        assert!(!s.contains("(Amount due)"));
     }
 
     #[test]

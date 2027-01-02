@@ -696,6 +696,18 @@ pub struct InvoiceLine {
     pub session_ids: Vec<String>,
 }
 
+/// Money received for an invoice. One transfer from a client that covers several
+/// invoices is one payment on each of them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Payment {
+    pub id: String,
+    pub date: NaiveDate,
+    #[serde(default)]
+    pub amount: f64,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// An invoice for one client and period. Built from tracked time, then freely
 /// edited; synced between Macs like boxes and notes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -733,6 +745,9 @@ pub struct Invoice {
     pub sent_on: Option<NaiveDate>,
     #[serde(default)]
     pub paid_on: Option<NaiveDate>,
+    /// Money received so far, oldest first.
+    #[serde(default)]
+    pub payments: Vec<Payment>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -750,6 +765,31 @@ impl Invoice {
 
     pub fn locked(&self) -> bool {
         self.status.locked()
+    }
+
+    /// Money received. An invoice marked as paid before payments were recorded
+    /// counts as received in full.
+    pub fn received(&self) -> f64 {
+        if self.payments.is_empty() {
+            return if self.status == InvoiceStatus::Paid { self.total_amount() } else { 0.0 };
+        }
+        let sum: f64 = self.payments.iter().map(|p| p.amount).sum();
+        (sum * 100.0).round() / 100.0 + 0.0
+    }
+
+    /// What is still owed, never below zero.
+    pub fn balance(&self) -> f64 {
+        ((self.total_amount() - self.received()) * 100.0).round().max(0.0) / 100.0
+    }
+
+    /// Sent, with some of the money in but not all of it.
+    pub fn partly_paid(&self) -> bool {
+        self.status == InvoiceStatus::Sent && self.received() > 0.0
+    }
+
+    /// Sent and still owed money: what a new payment can go towards.
+    pub fn awaiting_payment(&self) -> bool {
+        self.status == InvoiceStatus::Sent && self.balance() > 0.0
     }
 }
 

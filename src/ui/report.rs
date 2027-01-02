@@ -44,7 +44,8 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
         .map(|r| r.rounded_secs)
         .sum();
     let non_billable_secs = total_secs.saturating_sub(billable_secs);
-    let total_amount: f64 = rows.iter().map(|r| r.amount).sum();
+    // Adding zero turns the -0.0 an empty sum gives into a plain 0
+    let total_amount: f64 = rows.iter().map(|r| r.amount).sum::<f64>() + 0.0;
     let util_pct = if total_secs > 0 {
         ((billable_secs as f64 / total_secs as f64) * 100.0).round() as u32
     } else {
@@ -164,6 +165,7 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                            let mut to_custom = false;
                             egui::Frame::new()
                                 .fill(pal.bg_canvas)
                                 .corner_radius(CornerRadius::same(9))
@@ -217,50 +219,28 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
                                 "Custom",
                                 app.report_range == DateRangePreset::Custom,
                                 pal,
-                                || app.report_range = DateRangePreset::Custom,
+                                || to_custom = true,
                             );
                             });
                                 });
 
+                            if to_custom && app.report_range != DateRangePreset::Custom {
+                                // Starts from the period that was showing, with the
+                                // calendar open to change it
+                                app.report_custom_start = start_date;
+                                app.report_custom_end = end_date;
+                                app.report_range = DateRangePreset::Custom;
+                                crate::ui::date_range::open_range_picker(ui.ctx(), custom_range_id(), end_date);
+                            }
                             if app.report_range == DateRangePreset::Custom {
-                                ui.label(
-                                    RichText::new("From:").size(13.0).color(pal.text_secondary),
+                                crate::ui::date_range::date_range_picker(
+                                    ui,
+                                    custom_range_id(),
+                                    &mut app.report_custom_start,
+                                    &mut app.report_custom_end,
+                                    today_local,
+                                    pal,
                                 );
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(
-                                            &mut app.report_custom_start_str,
-                                        )
-                                        .desired_width(104.0)
-                                        .margin(Vec2::new(8.0, 6.0)),
-                                    )
-                                    .changed()
-                                {
-                                    if let Ok(d) = NaiveDate::parse_from_str(
-                                        &app.report_custom_start_str,
-                                        "%Y-%m-%d",
-                                    ) {
-                                        app.report_custom_start = d;
-                                    }
-                                }
-                                ui.label(
-                                    RichText::new("To:").size(13.0).color(pal.text_secondary),
-                                );
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut app.report_custom_end_str)
-                                            .desired_width(104.0)
-                                            .margin(Vec2::new(8.0, 6.0)),
-                                    )
-                                    .changed()
-                                {
-                                    if let Ok(d) = NaiveDate::parse_from_str(
-                                        &app.report_custom_end_str,
-                                        "%Y-%m-%d",
-                                    ) {
-                                        app.report_custom_end = d;
-                                    }
-                                }
                             }
 
                             ui.separator();
@@ -919,6 +899,10 @@ pub fn render_report_view(ctx: &egui::Context, app: &mut WorkLoggerApp, pal: Pal
             }
         }
     }
+}
+
+fn custom_range_id() -> egui::Id {
+    egui::Id::new("report_custom_range")
 }
 
 fn range_pill(
