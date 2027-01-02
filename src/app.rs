@@ -204,8 +204,6 @@ pub struct WorkLoggerApp {
     pub report_range: DateRangePreset,
     pub report_custom_start: NaiveDate,
     pub report_custom_end: NaiveDate,
-    pub report_custom_start_str: String,
-    pub report_custom_end_str: String,
     pub report_client_filter: Option<String>,
     pub report_billable_filter: BillableFilter,
     pub report_rounding: RoundingRule,
@@ -379,7 +377,6 @@ impl WorkLoggerApp {
         };
 
         let today = engine.day_of(now);
-        let today_str = today.format("%Y-%m-%d").to_string();
 
         Self {
             report_rounding: config.default_rounding,
@@ -412,8 +409,6 @@ impl WorkLoggerApp {
             report_range: DateRangePreset::Today,
             report_custom_start: today,
             report_custom_end: today,
-            report_custom_start_str: today_str.clone(),
-            report_custom_end_str: today_str,
             report_client_filter: None,
             report_billable_filter: BillableFilter::All,
             client_modal_open: false,
